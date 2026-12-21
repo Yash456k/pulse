@@ -5,7 +5,7 @@ import * as hud from "./bridge";
 import { TranscriptPicker, type PendingTranscript } from "./TranscriptPicker";
 import { ThreadList } from "./ThreadList";
 import { threadSection } from "./threadSections";
-import { Settings, type SettingsTab } from "./Settings";
+import { Settings, type SettingsTab } from "./SettingsPanel";
 import { useShortcut, shortcutLabel, DEFAULT_SHORTCUT } from "./Shortcut";
 import { VoiceBar, CompactVoice } from "./VoiceBar";
 import { alertDuration, hasStoredSettings, loadSettings, saveSettings, type PulseSettings } from "./settings";
