@@ -1,0 +1,67 @@
+.group-heading {
+  height: 32px;
+  width: 100%;
+  padding: 0 10px 0 6px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 9px;
+  background: #141416;
+  transition: background-color 140ms;
+}
+.group-heading:hover { background: #202023; }
+.group-heading .project-badge { background: transparent; padding: 0; }
+.group-heading .project-badge svg { width: 16px; height: 16px; }
+.group-name {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  letter-spacing: -.012em;
+}
+.group-count, .disclosure { color: #a4a4ab; font-size: 11px; }
+.disclosure { transition: transform 165ms var(--ease); }
+.group-heading[aria-expanded="true"] .disclosure { transform: rotate(90deg); }
+.group-children { padding-left: 22px; }
+.group-children .row { position: relative; }
+.group-children .row::before, .group-children .row:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 0;
+  height: 50%;
+  width: 10px;
+  border-left: 1px solid #494950;
+  pointer-events: none;
+}
+.group-children .row::before { border-bottom: 1px solid #494950; border-bottom-left-radius: 7px; }
+.group-children .row:not(:last-child)::after { top: calc(50% - 6px); height: calc(50% + 6px); }
+.thread-section:has(.thread-group, .thread-shelf) .row { height: 58px; padding-block: 2px; }
+.thread-section:has(.thread-group) > .row:not(:first-child) { box-shadow: inset 0 1px #ffffff12; border-radius: 0; }
+.thread-section:has(.thread-group) > .row:hover { border-radius: 9px; }
+.thread-group + .thread-group { margin-top: 3px; }
+.content:has(.thread-group) { scrollbar-color: #36363c transparent; }
+@media (prefers-reduced-motion: reduce) { .disclosure { transition: none; } }
+
+.section-toggle {
+  display: flex; align-items: center;
+  position: sticky; top: 0; z-index: 1; width: 100%; height: 26px; padding: 0 9px 0 6px; gap: 6px;
+  border-radius: 8px; background: #020202; color: var(--secondary); font-size: 11.5px; font-weight: 600;
+}
+.section-toggle:not(:disabled):hover { background: #1c1c20; color: var(--text); }
+.section-toggle svg { flex: none; color: #a4a4ab; transition: transform 165ms var(--ease); }
+.section-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.section-toggle .section-count { margin-left: auto; color: #a4a4ab; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .section-toggle svg { transition: none; } }
+
+/* Like T3, anchor the first shelf above the composer while there is room.
+   Incoming open rows fill the gap without moving the Working toggle. */
+.thread-section:has(.thread-shelf) {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+.thread-section:has(.thread-shelf) > * { flex: none; }
+.thread-section > :nth-child(1 of .thread-shelf) { margin-top: auto; }

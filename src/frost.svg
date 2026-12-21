@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="128" viewBox="0 0 96 32">
+  <defs>
+    <!-- Low-frequency ice margin and fine, static grains. -->
+    <filter id="ice" x="-10%" y="-50%" width="120%" height="200%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".19 .27" numOctaves="3" seed="15" result="edge"/>
+      <feDisplacementMap in="SourceGraphic" in2="edge" scale="10" xChannelSelector="R" yChannelSelector="G" result="rime"/>
+      <feTurbulence type="fractalNoise" baseFrequency="1.18" numOctaves="3" seed="9"/>
+      <feColorMatrix values="0 0 0 0 .91  0 0 0 0 .98  0 0 0 0 1  3.2 0 0 0 -1.32"/>
+      <feComposite in2="rime" operator="in"/>
+    </filter>
+    <linearGradient id="veil" x2="0" y2="1">
+      <stop stop-color="#f2fcff"/>
+      <stop offset=".18" stop-color="#b9e8ff" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#69bcff" stop-opacity="0"/>
+    </linearGradient>
+    <path id="fern" d="M0 0 4 9 M1.1 2.4 4.7 4 M2 4.4 1 7 M2.3 5.2 5.4 6.7 M3.1 7 2.8 8.6 M3.4 7.6 5.2 8.3 M3.2 3.4 4.6 3.1 M1.6 5.7 .3 6.8"/>
+  </defs>
+  <path filter="url(#ice)" fill="url(#veil)" d="M-3 -5H99V18L84 10 76 17 64 9 52 13 45 9 28 16 22 12 7 18-3 15Z"/>
+  <g stroke="#d8f6ff" stroke-width=".34" fill="none" stroke-linecap="round" opacity=".64">
+    <use href="#fern" transform="translate(7 3) rotate(-17) scale(1.05)"/>
+    <use href="#fern" transform="translate(21 -1) scale(-1 1)"/>
+    <use href="#fern" transform="translate(28 0) rotate(30) scale(.8)"/>
+    <use href="#fern" transform="translate(44 -1) scale(.58)"/>
+    <use href="#fern" transform="translate(63 0) rotate(45) scale(.76)"/>
+    <use href="#fern" transform="translate(74 0) rotate(-7) scale(.9)"/>
+    <use href="#fern" transform="translate(88 3) scale(-1.3 1)"/>
+  </g>
+</svg>

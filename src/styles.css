@@ -1,0 +1,465 @@
+:root {
+  font: 13px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --text: #f5f5f6;
+  --secondary: #b6b6bc;
+  --muted: #898990;
+  --blue: #47a2ff;
+  --line: rgb(255 255 255 / 9%);
+  --ease: cubic-bezier(.27,.03,.19,1);
+  color: var(--text);
+  color-scheme: dark;
+  user-select: none;
+  cursor: default;
+  -webkit-font-smoothing: antialiased;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+
+button, input {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+button:focus-visible { outline: 1.5px solid #ccc; outline-offset: -2px; }
+input { flex: 1; min-width: 0; outline: none; user-select: text; }
+input::placeholder { color: #99999f; }
+
+/* All three layers share one path and one timing curve. Card content has
+   its final dimensions throughout, including when a transition reverses. */
+.shell, .skin-shadow, .skin-border, .skin-fill, .skin-stage {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.shell {
+  --retract: 320ms;
+  --motion: var(--retract) cubic-bezier(.36,.02,.21,1);
+  --tilt: 0deg;
+  --offset-x: 0px;
+  --offset-y: 0px;
+  opacity: 1;
+  transition: opacity 140ms ease-out;
+}
+
+/* Fade the whole pill together without changing native hit testing. The
+   delay only applies on the way out, so an interaction wakes it immediately. */
+.shell[data-resting="true"]:not(:has(.handle:focus-visible)) {
+  opacity: .45;
+  transition: opacity 1s ease-in-out calc(var(--retract) + 2s);
+  @starting-style { opacity: 1; }
+}
+
+.shell.notice { --motion: 355ms var(--ease); }
+.shell.card { --motion: 415ms var(--ease); }
+.shell.peek { --motion: 230ms var(--ease); }
+.shell:is(.left, .right) { --tilt: 90deg; }
+.shell.bottom { --offset-y: 10px; }
+.shell.top { --offset-y: -10px; }
+.shell.left { --offset-x: -10px; }
+.shell.right { --offset-x: 10px; }
+
+/* Keep in sync with the native window's smoothstep on drop. */
+.shell[data-docking="true"] { --motion: 165ms cubic-bezier(.333,0,.667,1); }
+.shell[data-ready="false"] { visibility: hidden; }
+
+.skin-shadow { filter: drop-shadow(0 2px 3px rgb(0 0 0 / 30%)); }
+.skin-border, .skin-fill, .skin-stage {
+  clip-path: var(--skin-inner-clip);
+  will-change: clip-path;
+  transition: clip-path var(--motion);
+}
+
+.skin-border {
+  clip-path: var(--skin-outer-clip);
+  background: rgb(255 255 255 / 17%);
+  transition: clip-path var(--motion), background-color 200ms;
+}
+.skin-fill { background: #020202; }
+.shell.card .skin-border { background: rgb(255 255 255 / 12%); }
+.shell.peek .skin-border { background: rgb(255 255 255 / 30%); }
+
+/* Launch without scaling the content or moving the input. The outline
+   itself expands, and the mark fades up inside that outline. */
+.skin-shadow, .skin-stage { animation: arrive 300ms ease-out; }
+@keyframes arrive { from { opacity: 0; } to { opacity: 1; } }
+
+/* The handle has a rectangular hit area even at the pill's rounded tips.
+   Its keyboard focus ring belongs on the visible contour. */
+.handle, .pulse-position, .panel {
+  position: fixed;
+  top: 0;
+  left: 0;
+}
+.handle, header { touch-action: none; cursor: grab; }
+.handle:active, header:active { cursor: grabbing; }
+.handle, .panel[data-state="open"] { pointer-events: auto; }
+.handle { border-radius: 0; }
+.handle:focus-visible { outline: none; }
+.shell:has(.handle:focus-visible) .skin-border { background: #dedede; }
+
+/* Keep one ECG line centered on the same point during a hover or turn. */
+.pulse-position {
+  width: 0;
+  height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--motion), opacity 175ms 75ms ease-out;
+}
+:is(.card, .notice) .pulse-position { opacity: 0; transition: opacity 115ms ease-in; }
+.pulse {
+  flex: none;
+  color: var(--blue);
+  transform: rotate(var(--tilt)) scale(.9);
+  transition: transform var(--motion), color 220ms ease;
+}
+.pulse-mark { width: 42px; height: 22px; display: block; color: var(--blue); }
+.pulse .pulse-mark { color: inherit; }
+.peek .pulse { transform: rotate(var(--tilt)) scale(1.09); color: #63b2ff; }
+.trace { opacity: 0; stroke: #c9e8ff; stroke-dasharray: 14 100; }
+.shell:not(.card) .live .trace { animation: heartbeat 2.2s ease-in-out infinite; }
+.peek .pulse:not(.live) .trace { animation: heartbeat 850ms ease-out; }
+.pulse.wait .trace { animation: heartbeat 4s ease-in-out infinite; }
+@keyframes heartbeat {
+  0% { opacity: 0; stroke-dashoffset: 14; }
+  13%, 46% { opacity: 1; }
+  70%, 100% { opacity: 0; stroke-dashoffset: -100; }
+}
+
+/* The event surface uses the same edge anchor as the pill and expands smoothly
+   into a unified rounded stack when alerts overlap. Only title and status show. */
+.notice-stack {
+  position: fixed;
+  inset: 0;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 115ms ease-in, visibility 0s linear 120ms;
+}
+.notice .notice-stack {
+  visibility: visible;
+  opacity: 1;
+  transition: opacity 180ms ease-out 90ms, visibility 0s;
+}
+@starting-style {
+  .notice .notice-stack { opacity: 0; }
+}
+.notification {
+  --tone: var(--blue);
+  position: fixed;
+  inset: 0 auto auto 0;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 17px 0 13px;
+  text-align: left;
+  pointer-events: none;
+  touch-action: none;
+  transition: transform var(--motion), background-color 140ms;
+  animation: notice-row-in 160ms ease-out;
+}
+.notice .notification {
+  pointer-events: auto;
+}
+.notice-stack[data-count="1"] .notification {
+  border-radius: 30px;
+}
+.notification:hover, .notification:focus-visible {
+  background: rgb(255 255 255 / 5%);
+}
+.notification[data-sep="true"]::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: 0;
+  height: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+@keyframes notice-row-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.notification[data-kind="completed"] { --tone: #42dca5; }
+.notification[data-kind="review"] { --tone: #bd9bff; }
+.notification[data-kind="waiting"] { --tone: #ffc474; }
+.notification[data-kind="failed"] { --tone: #ff828c; }
+.notice-icon {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  position: relative;
+  color: var(--tone);
+  border-radius: 50%;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.countdown { position: absolute; inset: 0; transform: rotate(-90deg); }
+.countdown circle {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  animation: countdown var(--notice-time) linear forwards;
+}
+@keyframes countdown { to { stroke-dashoffset: 100; } }
+.notice-copy { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.notice-label { color: var(--tone); font-size: 11.5px; font-weight: 500; }
+.notice-title {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.notification > svg { flex: none; color: var(--muted); transition: color 140ms; }
+.notification:hover > svg { color: var(--text); }
+
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  contain: layout style;
+  transform: translate3d(var(--panel-x), var(--panel-y), 0);
+  pointer-events: none;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 125ms ease-in, visibility 0s linear 150ms;
+}
+.panel[data-state="open"] {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 215ms ease-out 105ms, visibility 0s;
+}
+.panel > :is(header, .content-wrap) {
+  transform: translate3d(var(--offset-x), var(--offset-y), 0);
+  transition: transform 160ms ease-in;
+}
+.card .panel > :is(header, .content-wrap) {
+  transform: translate3d(0, 0, 0);
+  transition: transform 330ms var(--ease) 70ms;
+}
+
+header, .brand, header button, .row, .composer, .link-row, .server-row {
+  display: flex;
+  align-items: center;
+}
+header {
+  flex: none;
+  height: 46px;
+  padding: 4px 11px 0 16px;
+  justify-content: space-between;
+}
+.brand { gap: 8px; }
+.brand strong { font-size: 13px; font-weight: 600; letter-spacing: -.015em; }
+.brand .pulse-mark { width: 25px; height: 18px; stroke-width: 3; }
+header button {
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  color: #151515;
+  background: #f6f6f7;
+  transition: background-color 150ms, color 150ms, transform 150ms;
+}
+header button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+header .fold:hover { background: white; color: black; }
+.top .fold svg { transform: rotate(180deg); }
+.left .fold svg { transform: rotate(90deg); }
+.right .fold svg { transform: rotate(-90deg); }
+header button:active, .composer button:active { transform: scale(.92); }
+
+.content-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
+.content {
+  flex: 1;
+  min-width: 0;
+  padding: 0 8px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  contain: layout style;
+}
+/* The three lines are always in the same slots, including when a timer
+   crosses a minute boundary, or links and subagents arrive mid-run. */
+.row {
+  display: grid;
+  grid-template-rows: 17px 21px 16px;
+  align-items: center;
+  height: 66px;
+  width: 100%;
+  padding: 6px 9px;
+  text-align: left;
+  border-radius: 12px;
+  transition: background-color 140ms;
+}
+.row:hover, .row:focus-visible { background: #19191b; }
+.row-top, .row-foot, .meta, .timer, .age {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #a4a4ab;
+  font-size: 11.5px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.row svg { flex: none; stroke-width: 1.8; }
+.row-top, .row-foot, .project-name, .title, .environment, .project-badge span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-name { flex: 1; }
+.project-badge {
+  display: grid;
+  flex: none;
+  place-items: center;
+  height: 16px;
+  min-width: 16px;
+  max-width: 27px;
+  padding-inline: 2px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  font: 700 9px/16px Consolas, monospace;
+}
+.timer, .age { flex: none; justify-content: flex-end; gap: 4px; font-weight: 500; }
+.timer { color: #c1c1c8; }
+.live .timer { color: var(--blue); }
+.wait .timer { color: #ffc474; }
+.review :is(.timer, .age) { color: #bd9bff; }
+.failed { color: #f5878b; }
+.card .live .timer svg { animation: working 6s linear infinite; }
+@keyframes working { to { transform: rotate(360deg); } }
+.title {
+  display: block;
+  font-size: 13.5px;
+  line-height: 20px;
+  font-weight: 550;
+  letter-spacing: -.012em;
+  color: #eaeaec;
+}
+.live-row .title, .row:hover .title { color: white; }
+.row-foot { gap: 5px; font-size: 11px; }
+.environment { flex: 1; }
+.meta { flex: none; gap: 3px; margin-left: 3px; font-size: 11px; }
+.link { color: #41dab0; }
+.link[data-state="merged"] { color: #bd9bff; }
+.link[data-state="closed"] { color: #f5878b; }
+.link[data-state="draft"] { color: var(--secondary); }
+.provider { margin-left: 4px; flex: none; opacity: .8; }
+.row:hover .provider { opacity: 1; }
+.empty-wrap { display: grid; height: 100%; place-items: center; }
+.empty { color: var(--secondary); font-size: 12px; }
+
+.pair { padding: 4px 5px 0; display: grid; gap: 7px; }
+.link-row, .composer { gap: 6px; }
+.link-row input, .composer {
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 18px;
+  background: #171719;
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  transition: border-color 140ms ease;
+}
+.server-row {
+  gap: 7px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 16px;
+  background: #141416;
+  border: 1px solid var(--line);
+  font-size: 12px;
+  transition: border-color 140ms ease;
+}
+.server-row:focus-within, .link-row input:focus, .composer:focus-within { border-color: #555559; }
+.server-icon { flex: none; color: var(--muted); }
+.link-row button, .composer button {
+  flex: none;
+  background: var(--text);
+  color: black;
+  transition: transform 130ms, background-color 140ms, color 140ms;
+}
+.composer button:not(:disabled) { background: var(--blue); color: #05080c; }
+.link-row button { height: 36px; border-radius: 18px; padding: 0 15px; font-weight: 600; }
+.pair-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 1px 4px 0;
+  min-height: 18px;
+}
+.pair-hint {
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.server-toggle {
+  flex: none;
+  max-width: 124px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--blue);
+  padding: 2px 6px;
+  margin-right: -4px;
+  border-radius: 6px;
+  transition: background-color 130ms, color 130ms;
+}
+.server-toggle:hover { background: rgb(71 162 255 / 12%); color: #75baff; }
+.composer-dock { flex: none; padding: 6px 10px 10px; }
+.composer { padding-right: 4px; }
+.composer button { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; }
+.link-row button:disabled, .composer button:disabled { background: #29292c; color: #a7a7ac; }
+.alert-dock { position: absolute; left: 9px; right: 9px; bottom: 3px; }
+[role="alert"] {
+  max-height: 112px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  user-select: text;
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: #221619;
+  color: #fecaca;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.shell[data-paired="false"] [role="alert"] { max-height: 46px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .shell { --retract: 100ms; }
+  /* No scale-in, looping waveform or sliding text. Retain the short crossfade. */
+  .skin-shadow, .skin-stage, .trace, .timer svg, .countdown circle, .notification { animation: none !important; }
+  .skin-border, .skin-fill, .skin-stage, .pulse, .pulse-position, .notification, .panel > :is(header, .content-wrap) {
+    transition-duration: 100ms !important;
+  }
+  .panel[data-state="open"], .notice .notice-stack { transition: opacity 130ms, visibility 0s; }
+  .panel > :is(header, .content-wrap) { transform: none; }
+}

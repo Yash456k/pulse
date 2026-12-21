@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "targets": ["deb"],
+    "shortDescription": "Floating notifications and local dictation for T3 Code",
+    "longDescription": "An independent desktop companion for tracking threads and sending voice drafts.",
+    "linux": {
+      "deb": {
+        "depends": ["libc6 (>= 2.39)", "libasound2", "libasound2-plugins", "libx11-6"]
+      }
+    }
+  }
+}

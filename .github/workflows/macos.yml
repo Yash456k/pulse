@@ -1,0 +1,35 @@
+name: Pulse macOS build check
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - name: Build and verify the native app
+        run: |
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --release
+          npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri bundle --ci --bundles app
+          app="src-tauri/target/release/bundle/macos/Pulse.app"
+          test -x "$app/Contents/MacOS/pulse"
+          plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist"
+          codesign --force --sign - --entitlements src-tauri/Entitlements.plist "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" Pulse-macOS-test.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-test-build
+          path: Pulse-macOS-test.zip
+          retention-days: 7
