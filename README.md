@@ -2,7 +2,7 @@
 
 **An unofficial desktop companion for [T3 Code](https://github.com/pingdotgg/t3code).** Pulse is an independent project. T3 Tools, Inc. does not maintain, endorse or sponsor it, and has no affiliation with it.
 
-[Download Pulse](https://github.com/Yash456k/pulse/releases/latest) · [Setup](#connect-your-server) · [Dictation](#dictate) · [Build from source](#build-from-source) · [MIT license](LICENSE)
+[Download Pulse](https://github.com/Yash456k/pulse/releases/latest) · [Setup](#connect-your-server) · [Agent skill](#configure-with-an-agent) · [Dictation](#dictate) · [Build from source](#build-from-source) · [MIT license](LICENSE)
 
 ![Pulse showing a question, a finished accessibility check and a running build in a sample project](docs/pulse.png)
 
@@ -22,6 +22,16 @@ Leave T3 Code running and switch to something else. Pulse sits at the center of 
 | macOS | Experimental source port. A [manual build check](.github/workflows/macos.yml) is available. Desktop behavior and microphone permissions still need native testing. |
 
 The initial builds are unsigned. Compare the SHA-256 digest of your download with `SHA256SUMS` in the same release. On Linux, Pulse prefers X11 when available. XWayland is unverified. Native Wayland may restrict global shortcuts, pointer tracking and window positioning.
+
+## Configure with an agent
+
+Install the [`pulse` skill](skills/pulse/SKILL.md) so a coding agent can install, upgrade, pair, configure local speech models, set up auto-start, or troubleshoot Pulse for you:
+
+```sh
+npx skills add Yash456k/pulse
+```
+
+Or copy [`skills/pulse/SKILL.md`](skills/pulse/SKILL.md) into `~/.agents/skills/pulse/SKILL.md` or `~/.claude/skills/pulse/SKILL.md`, then ask your agent to set up or configure Pulse.
 
 ## Connect your server
 
