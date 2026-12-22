@@ -318,7 +318,7 @@ export function voiceTests({ openHud, ORIGIN }) {
         assert.equal(await h.count("voice_deliver"),0);
         await h.sendsNothing("filler only");
       }),
-    test("[V40] Separate missed pastes keep independent drafts and destinations",
+    test("[V40] A new missed paste replaces the previous draft instead of stacking",
       {voice:{destination:"auto"}}, {voice:{pasteLands:false}}, async h => {
         await h.dictate();
         await h.waitView("card");
@@ -331,9 +331,10 @@ export function voiceTests({ openHud, ORIGIN }) {
         await h.waitView("card");
         assert.equal(await draft.inputValue(),"Second message");
         assert.equal(await h.page.getByRole("button",{name:"Send",exact:true}).isDisabled(),true);
+        assert.equal(await h.page.getByText(/drafts/).count(), 0, "must not show draft stack count");
         await h.button("Done").click();
-        assert.equal(await draft.inputValue(),"Edited first message");
-        await h.sendsNothing("multiple drafts");
+        await h.page.getByLabel("Ask T3").waitFor();
+        await h.sendsNothing("replaced draft");
       }),
 
     test("[V41] Send to T3 puts open threads first, Working open, Settled collapsed, and queues running choices",
@@ -1090,7 +1091,7 @@ export function voiceTests({ openHud, ORIGIN }) {
       await h.page.getByRole("checkbox", { name: NAMES.pauses }).uncheck();
       await h.page.waitForFunction((k) => JSON.parse(localStorage.getItem(k) || "{}").voice?.nanoBackground === false, KEY, { timeout: 2000 });
       const after = await h.saved();
-      assert.deepEqual({ ...after.voice, nanoBackground: undefined }, { ...before.voice, nanoBackground: undefined }, "other voice settings untouched");
+      assert.deepEqual({ ...after.voice, nanoBackground: undefined, pillClick: undefined }, { ...before.voice, nanoBackground: undefined, pillClick: undefined }, "other voice settings untouched");
       assert.deepEqual(after.alerts, before.alerts);
       await h.page.reload();
       await h.page.waitForFunction(() => window.__HUD__?.snap().lastHitRect);
@@ -1201,14 +1202,14 @@ export function voiceTests({ openHud, ORIGIN }) {
       assert.equal(await h.count("voice_end"),1);
     }),
 
-    test("[V52] No speech auto-dismisses at three seconds without hiding a later take",
+    test("[V52] No speech auto-dismisses at one second without hiding a later take",
       {voice:{mode:"toggle"}}, {voice:{fail:{voice_transcribe:"No speech detected. Check your microphone and try again."}}}, async h => {
         await h.page.clock.install();
         await h.dictate();
         await h.button("Dictation details").waitFor();
-        await h.page.clock.runFor(2800);
+        await h.page.clock.runFor(700);
         await h.waitView("voice");
-        await h.page.clock.runFor(250);
+        await h.page.clock.runFor(400);
         await h.waitView("notch");
         assert.equal(await h.count("voice_deliver"),0);
         await h.setVoice({fail:{},transcripts:{parakeet:"Uh, um."}});
@@ -1216,7 +1217,7 @@ export function voiceTests({ openHud, ORIGIN }) {
         await h.button("Dictation details").waitFor();
         await h.hotkey("press"); await h.hotkey("release");
         await h.called("voice_begin",3);
-        await h.page.clock.runFor(3500);
+        await h.page.clock.runFor(1500);
         await h.button("Stop and transcribe").waitFor();
         assert.equal((await h.native()).recording,true);
         await h.hotkey("cancel");
@@ -1341,5 +1342,156 @@ export function voiceTests({ openHud, ORIGIN }) {
         await h.close();
       }
     }],
+
+    test("[V59] t3:dismiss clears matching persistent alerts and prunes deferred pending alerts",
+      { alerts: { waiting: "stay", completed: "stay" } }, {}, async (h) => {
+        await h.emit("t3:event", { kind: "waiting", threadId: "t1", title: "Needs input" });
+        await h.emit("t3:event", { kind: "completed", threadId: "t2", title: "Done run" });
+        await h.waitView("notice");
+        assert.equal(await h.page.locator(".notification").count(), 2);
+        await h.emit("t3:dismiss", { threadId: "t1", kinds: ["completed"], reason: "restarted" });
+        await sleep(60);
+        assert.equal(await h.page.locator(".notification").count(), 2, "non-matching kind stays");
+        await h.emit("t3:dismiss", { threadId: "t1", kinds: ["waiting", "review"], reason: "resolved" });
+        await h.page.locator('.notification[data-thread-id="t1"]').waitFor({ state: "detached" });
+        assert.equal(await h.page.locator(".notification").count(), 1);
+        await h.emit("t3:dismiss", { threadId: "t2", reason: "visited" });
+        await h.waitView("notch");
+
+        // Deferred alert queued while dictating is pruned when t3:dismiss arrives before stop.
+        await h.hold();
+        await h.waitView("voice");
+        await h.emit("t3:event", { kind: "waiting", threadId: "t3", title: "Opened while speaking", attentionKey: "input:q9" });
+        await h.emit("t3:dismiss", { threadId: "t3", reason: "visited" });
+        await h.hotkey("cancel");
+        await sleep(300);
+        assert.equal((await h.snap()).view, "notch");
+      }),
+
+    test("[V60] Clicking one persistent alert keeps the rest, and card open/close preserves persistent alerts",
+      { alerts: { waiting: "stay" } }, {}, async (h) => {
+        await h.emit("t3:event", { kind: "waiting", threadId: "p1", title: "First wait" });
+        await h.emit("t3:event", { kind: "waiting", threadId: "p2", title: "Second wait" });
+        await h.waitView("notice");
+        await sleep(420);
+        assert.equal(await h.page.locator(".notification").count(), 2);
+
+        await h.page.locator('.notification[data-thread-id="p1"]').click();
+        await h.page.locator('.notification[data-thread-id="p1"]').waitFor({ state: "detached" });
+        assert.equal((await h.snap()).view, "notice");
+        assert.equal(await h.page.locator('.notification[data-thread-id="p2"]').count(), 1);
+
+        await h.emit("hud:action", { action: "open_card" });
+        await h.waitView("card");
+        await h.emit("hud:action", { action: "collapse" });
+        await h.waitView("notice");
+        assert.equal(await h.page.locator('.notification[data-thread-id="p2"]').count(), 1);
+        await h.page.keyboard.press("Escape");
+        await h.waitView("notch");
+      }),
+
+    test("[V61] Pill single-click opens and double-click dictates by default, and setting reverses them",
+      { voice: { mode: "hold", pillClick: "open" } }, {}, async (h) => {
+        const handle = h.page.locator("button.handle");
+        await h.page.evaluate(() => window.__HUD__.setT3({ connected: true }));
+        const box = await handle.boundingBox();
+        const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+
+        // Default: single click opens panel after double-click window.
+        await h.page.mouse.click(cx, cy);
+        await h.waitView("card", 1200);
+        await h.collapse();
+
+        // Default: double-click starts toggle dictation immediately (even when shortcut mode is hold).
+        await h.page.mouse.dblclick(cx, cy);
+        await h.called("voice_begin");
+        await h.waitView("voice");
+        assert.equal((await h.calls("set_hit_rect")).at(-1).args.preserveFocus, true);
+        await h.button(NAMES.stop).click();
+        await h.called("voice_deliver");
+        await h.hotkey("cancel");
+        await h.waitView("notch");
+
+        // Switch setting to Start dictation and verify persistence across reload.
+        await h.openSettings(NAMES.voiceView);
+        await h.choose("Pill click: Start dictation");
+        await h.page.waitForFunction((k) => JSON.parse(localStorage.getItem(k) || "{}").voice?.pillClick === "dictate", KEY);
+        await h.page.reload();
+        await h.page.waitForFunction(() => window.__HUD__?.snap().lastHitRect);
+        assert.equal((await h.saved()).voice.pillClick, "dictate");
+
+        // Reversed: single click starts toggle dictation, double-click opens panel.
+        await h.page.mouse.click(cx, cy);
+        await h.called("voice_begin", 1);
+        await h.waitView("voice");
+        await h.hotkey("cancel");
+        await h.waitView("notch");
+        await h.page.mouse.dblclick(cx, cy);
+        await h.waitView("card");
+      }),
+
+    test("[V62] Untouched copied transcript auto-dismisses after 6s and clears on collapse",
+      { voice: { destination: "auto" } }, { voice: { pasteLands: false } }, async (h) => {
+        await h.page.clock.install();
+        await h.dictate();
+        await h.waitView("card");
+        await h.page.getByRole("region", { name: "Send dictation" }).waitFor();
+        await h.emit("hud:hover", { inside: false });
+        await h.page.clock.runFor(5800);
+        assert.equal((await h.snap()).view, "card");
+        await h.page.clock.runFor(350);
+        await h.waitView("notch");
+        await h.openCard();
+        await h.page.getByLabel("Ask T3").waitFor();
+
+        // Untouched copied transcript also clears when collapsing directly.
+        await h.collapse();
+        await h.dictate();
+        await h.waitView("card");
+        await h.page.getByRole("region", { name: "Send dictation" }).waitFor();
+        await h.collapse();
+        await h.openCard();
+        await h.page.getByLabel("Ask T3").waitFor();
+      }),
+
+    test("[V63] Cold frost SVG uses zero filter primitives and animates transform/opacity only",
+      { voice: { model: "nano" } }, NANO, async (h) => {
+        const frost = await h.page.locator(".pill-frost").evaluate(async (el) => {
+          const style = getComputedStyle(el);
+          const bg = style.backgroundImage;
+          const svgMatch = bg.match(/url\("([^"]+)"\)/);
+          let svgText = "";
+          if (svgMatch) {
+            svgText = await fetch(svgMatch[1]).then((r) => r.text());
+          }
+          return {
+            transitionProperty: style.transitionProperty,
+            maskImage: style.maskImage,
+            svgText,
+          };
+        });
+        assert.doesNotMatch(frost.transitionProperty, /\b(width|height)\b/);
+        assert.match(frost.transitionProperty, /\btransform\b/);
+        assert.match(frost.transitionProperty, /\bopacity\b/);
+        assert.equal(frost.maskImage, "none");
+        if (frost.svgText.startsWith("<svg")) {
+          assert.doesNotMatch(frost.svgText, /<filter|feTurbulence|feDisplacementMap/i);
+        }
+      }),
+
+    ...[["linux", false], ["windows", true]].map(([platform, resting]) =>
+      test(`[V64] The resting pill ${resting ? "refuses" : "takes"} focus on ${platform}, and dictation never takes it`, {}, { voice: { platform } }, async h => {
+        const settled = expected => h.page.waitForFunction(
+          want => window.__HUD__.calls("set_hit_rect").at(-1)?.args.preserveFocus === want, expected, { timeout: 2500 });
+        await settled(resting);
+        await h.hotkey("press");
+        await h.waitView("voice");
+        await settled(true);
+        await h.hotkey("cancel");
+        await h.waitView("notch");
+        await settled(resting);
+        await h.openCard();
+        await settled(false);
+      })),
   ];
 }

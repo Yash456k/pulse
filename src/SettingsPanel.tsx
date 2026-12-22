@@ -6,7 +6,7 @@ import { DEFAULT_SHORTCUT, isModifierPair, ShortcutField, ShortcutKeys, portable
 import {
   ALERT_DURATIONS, ALERT_KINDS, AUTO_FINISH_MS, BUILTIN_MODELS, formatBytes, formatClock, isAbsoluteGgufPath,
   isLoopbackUrl, MAX_RECORD_MS, microphoneArgs, modelLabel, modelProblem, transcribeArgs,
-  type AlertMode, type PulseSettings, type VoiceSettings,
+  type AlertMode, type PillClickAction, type PulseSettings, type VoiceSettings,
 } from "./settings";
 import {
   cancelDownload, refreshModels, startDownload, useDownloadErrors, useDownloads, useLevel, useModels,
@@ -623,6 +623,22 @@ function VoicePane({ settings, onChange, paired, dictationBusy, dictationEpoch, 
           Limit 90 seconds. The composer mic always creates a draft.
         </p>
       </div>
+      <Field title="Pill click">
+        <Segmented<PillClickAction>
+          label="Pill click"
+          value={voice.pillClick}
+          onChange={(pillClick) => setVoice({ pillClick })}
+          options={[
+            { id: "open", label: "Open panel" },
+            { id: "dictate", label: "Start dictation" },
+          ]}
+        />
+        <p className="field-hint">
+          {voice.pillClick === "open"
+            ? "Click the pill to open Pulse. Double-click to dictate."
+            : "Click the pill to dictate. Double-click to open Pulse."}
+        </p>
+      </Field>
       <Field
         title="Model"
         aside={models && !anyInstalled ? <span className="field-note warn">No model installed</span> : undefined}

@@ -6,7 +6,7 @@ import { TranscriptPicker, type PendingTranscript } from "./TranscriptPicker";
 import { ThreadList } from "./ThreadList";
 import { threadSection } from "./threadSections";
 import { Settings, type SettingsTab } from "./SettingsPanel";
-import { useShortcut, shortcutLabel, DEFAULT_SHORTCUT } from "./Shortcut";
+import { useShortcut, portableVoice, shortcutLabel, DEFAULT_SHORTCUT } from "./Shortcut";
 import { VoiceBar, CompactVoice } from "./VoiceBar";
 import { alertDuration, hasStoredSettings, loadSettings, saveSettings, type PulseSettings } from "./settings";
 import { buildPairArgs, isPairingLink, serverDisplayHost } from "./pairing";
@@ -23,6 +23,8 @@ import {
   type ViewportSize,
 } from "./layout";
 import {
+  clearTimedNotices,
+  dismissMatchingNotices,
   dismissNotice,
   enqueueNotice,
   isNoticeKind,
@@ -38,6 +40,8 @@ const DRAG_THRESHOLD_PX = 3;
 const POST_DRAG_COOLDOWN_MS = 250;
 const OUTSIDE_TOGGLE_GUARD_MS = 350;
 const AWAY_COLLAPSE_MS = 3000;
+const DOUBLE_CLICK_MS = 200;
+const TRANSCRIPT_AUTO_DISMISS_MS = 6000;
 const NOTICE_EXIT_MS = 180;
 const noticeTypes: Record<NoticeKind, { label: string; Icon: typeof Check }> = {
   completed: { label: "Completed", Icon: Check },
@@ -94,7 +98,10 @@ export default function App() {
   const [serverFieldOpen, setServerFieldOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [transcripts, setTranscripts] = useState<PendingTranscript[]>([]);
+  const transcriptsRef = useRef<PendingTranscript[]>(transcripts);
+  transcriptsRef.current = transcripts;
   const nextTranscript = useRef(0);
+  const [lastPickerActivityAt, setLastPickerActivityAt] = useState(0);
   const [sentId, setSentId] = useState<number>();
   useEffect(() => {
     if (!sentId) return;
@@ -131,6 +138,16 @@ export default function App() {
   const lastPreserveFocus = useRef(false);
   const lastNoticeId = useRef(0);
   const lastHitExpanded = useRef<boolean | null>(null);
+  const pillClickTimer = useRef<number | undefined>(undefined);
+  const t3Ref = useRef<T3StatePayload | undefined>(t3);
+  t3Ref.current = t3;
+
+  function clearPillClickTimer() {
+    if (pillClickTimer.current !== undefined) {
+      window.clearTimeout(pillClickTimer.current);
+      pillClickTimer.current = undefined;
+    }
+  }
 
   const edge: Edge = config?.edge ?? "bottom";
   const paired = config?.paired ?? false;
@@ -214,18 +231,24 @@ export default function App() {
         setTranscripts(previous => previous.map(item => item.id === pending?.id ? { ...item, text: value, copied: text } : item));
         return;
       }
-      const item = { id: ++nextTranscript.current, text, copied: copied ? text : null };
-      setTranscripts(previous => [item, ...previous]);
+      const item: PendingTranscript = { id: ++nextTranscript.current, text, copied: copied ? text : null, edited: false };
+      setTranscripts([item]);
+      setLastPickerActivityAt(Date.now());
       setSettingsOpen(false);
-      clearActiveNotices();
+      clearTimedNoticesOnly();
       setHudView("card");
     },
     isTestBusy: () => testBusy.current,
     onStart: () => {
+      clearPillClickTimer();
       setDictationEpoch((n) => n + 1);
     },
   });
-  const shortcut = useShortcut()?.shortcut ?? DEFAULT_SHORTCUT;
+  const shortcutState = useShortcut();
+  const shortcut = shortcutState?.shortcut ?? DEFAULT_SHORTCUT;
+  // Only Windows pastes into the editor you came from, so only there does the resting
+  // pill refuse focus. Elsewhere a click must focus Pulse or typing would miss the card.
+  const pillTakesFocus = portableVoice(shortcutState);
   const voice = dictation.session;
   const voiceRef = dictation.ref;
   const dictationRef = useRef(dictation);
@@ -259,6 +282,22 @@ export default function App() {
     setHudView("notch");
   }
 
+  function clearTimedNoticesOnly(options?: { keepRetract?: boolean }) {
+    const prev = noticesRef.current;
+    if (prev.length === 0) {
+      if (!options?.keepRetract) setRetractingNotices([]);
+      return;
+    }
+    const kept = clearTimedNotices(prev);
+    noticesRef.current = kept;
+    setNotices(kept);
+    if (kept.length === 0 && options?.keepRetract && viewRef.current === "notice") {
+      setRetractingNotices(prev);
+    } else if (kept.length === 0) {
+      setRetractingNotices([]);
+    }
+  }
+
   function clearActiveNotices(options?: { keepRetract?: boolean }) {
     const prev = noticesRef.current;
     if (prev.length === 0) {
@@ -274,16 +313,30 @@ export default function App() {
     }
   }
 
-  function collapseToNotch(options?: { outside?: boolean }) {
+  function collapseToNotch(options?: { outside?: boolean; clearAllNotices?: boolean }) {
+    clearPillClickTimer();
     composer.current?.blur();
     if (options?.outside) {
       collapsedByOutsideAt.current = Date.now();
+    }
+    const activeTranscript = transcriptsRef.current[0];
+    if (activeTranscript && activeTranscript.copied !== null && !activeTranscript.edited) {
+      setTranscripts([]);
     }
     if (voiceRestView() === "voice") {
       setHudView("voice");
       return;
     }
-    clearActiveNotices({ keepRetract: true });
+    if (options?.clearAllNotices) {
+      clearActiveNotices({ keepRetract: true });
+    } else {
+      clearTimedNoticesOnly({ keepRetract: true });
+      if (noticesRef.current.length > 0) {
+        setRetractingNotices([]);
+        setHudView("notice");
+        return;
+      }
+    }
     const overNotch = pointInsideRect(lastPointerPos.current, layoutRef.current.handle, NOTCH_LATCH_MARGIN_PX);
     if (overNotch) {
       hoverLatchedUntilLeave.current = true;
@@ -327,7 +380,14 @@ export default function App() {
         return;
       }
       if (configRef.current?.paired) {
-        for (const event of pending.values()) display(event);
+        const liveThreads = t3Ref.current?.threads;
+        for (const event of pending.values()) {
+          if (event.kind === "waiting" || event.kind === "review") {
+            const match = liveThreads?.find((t) => t.id === event.threadId);
+            if (match && !match.waiting) continue;
+          }
+          display(event);
+        }
       }
       pending.clear();
     }
@@ -392,17 +452,18 @@ export default function App() {
       }),
       hud.subscribe("hud:action", ({ action }) => {
         if (!alive) return;
+        clearPillClickTimer();
         actionReceivedBeforeReady.current = true;
         if (action === "collapse") {
           if (viewRef.current === "notice" && noticesRef.current.some(n => n.persistent || n.kind === "waiting" || n.kind === "review")) return;
           collapseToNotch({ outside: true });
         } else if (action === "open_card") {
-          clearActiveNotices();
+          clearTimedNoticesOnly();
           setHudView("card");
         } else if (action === "quick_command") {
           const wasCard = viewRef.current === "card";
           focusRequested.current = !wasCard;
-          clearActiveNotices();
+          clearTimedNoticesOnly();
           setHudView("card");
           if (wasCard) {
             composer.current?.focus();
@@ -411,18 +472,34 @@ export default function App() {
           if (viewRef.current === "card") {
             collapseToNotch();
           } else if (Date.now() - collapsedByOutsideAt.current >= OUTSIDE_TOGGLE_GUARD_MS) {
-            clearActiveNotices();
+            clearTimedNoticesOnly();
             setHudView("card");
           }
         }
       }),
       hud.subscribe("t3:state", (state) => {
         if (alive) {
+          t3Ref.current = state;
           setT3(state);
           reconcile(state);
         }
       }),
       hud.subscribe("t3:event", notify),
+      hud.subscribe("t3:dismiss", ({ threadId, kinds }) => {
+        if (!alive || !threadId) return;
+        const queued = pending.get(threadId);
+        if (queued && (!kinds || kinds.length === 0 || (isNoticeKind(queued.kind) && kinds.includes(queued.kind)))) {
+          pending.delete(threadId);
+        }
+        const prev = noticesRef.current;
+        const next = dismissMatchingNotices(prev, threadId, kinds);
+        if (next.length === prev.length) return;
+        noticesRef.current = next;
+        setNotices(next);
+        if (next.length === 0 && viewRef.current === "notice") {
+          collapseToNotch({ clearAllNotices: true });
+        }
+      }),
       hud.subscribe("voice:stopped", ({reason}) => {
         if (!alive) return;
         if (reason === "max") void dictationRef.current.finish();
@@ -434,6 +511,7 @@ export default function App() {
       }),
       hud.subscribe("voice:hotkey", (payload) => {
         if (!alive) return;
+        clearPillClickTimer();
         if (payload?.action === "cancel") setVoiceCancelSignal((n) => n + 1);
         dictationRef.current.handleHotkey(payload);
       }),
@@ -474,8 +552,11 @@ export default function App() {
 
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      clearPillClickTimer();
       if (voiceRef.current.phase !== "idle") {
         dictationRef.current.cancel();
+      } else if (viewRef.current === "notice") {
+        collapseToNotch({ clearAllNotices: true });
       } else if (viewRef.current !== "notch") {
         collapseToNotch();
       }
@@ -510,6 +591,7 @@ export default function App() {
 
     return () => {
       alive = false;
+      clearPillClickTimer();
       window.clearTimeout(retry);
       pending.clear();
       stopVoiceListeners();
@@ -532,7 +614,7 @@ export default function App() {
     const surface = view === "card" || view === "notice";
     const nextRect = surface ? layout[view] : layout.handle;
     const expanded = view === "card" || (view === "notice" && !hasPersistentNotice);
-    const preserveFocus = view === "voice";
+    const preserveFocus = pillTakesFocus ? view === "voice" : view !== "card";
     const noticeId = view === "notice" ? Math.max(0, ...notices.map(n => n.id)) : 0;
     if (sameHitRect(lastHitRect.current, nextRect) && lastHitExpanded.current === expanded && lastPreserveFocus.current === preserveFocus && lastNoticeId.current === noticeId) return;
     lastNoticeId.current = noticeId;
@@ -540,7 +622,7 @@ export default function App() {
     lastHitRect.current = nextRect;
     lastHitExpanded.current = expanded;
     void hud.setHitRect(nextRect, expanded, preserveFocus, noticeId > 0).catch(console.error);
-  }, [ready, layout, view, hasPersistentNotice, notices]);
+  }, [ready, layout, view, hasPersistentNotice, notices, pillTakesFocus]);
 
   // Focus composer reliably whether opening card or already on card.
   useLayoutEffect(() => {
@@ -613,6 +695,24 @@ export default function App() {
   useEffect(() => {
     if (view !== "card" && settingsOpen) setSettingsOpen(false);
   }, [view, settingsOpen]);
+
+  // Clear any pending single-click timer if the HUD leaves the compact pill.
+  useEffect(() => {
+    if (view !== "notch" && view !== "peek") clearPillClickTimer();
+  }, [view]);
+
+  // Auto-dismiss an untouched, already-copied fallback transcript after 6 s of inactivity.
+  useEffect(() => {
+    if (!ready || !choosingThread || !pending || pending.copied === null || pending.edited) return;
+    if (view !== "card" || pointerInside || settingsOpen) return;
+    const timer = window.setTimeout(() => {
+      const current = transcriptsRef.current[0];
+      if (!current || current.id !== pending.id || current.copied === null || current.edited) return;
+      setTranscripts([]);
+      collapseToNotch();
+    }, TRANSCRIPT_AUTO_DISMISS_MS);
+    return () => window.clearTimeout(timer);
+  }, [ready, choosingThread, pending?.id, pending?.copied, pending?.edited, lastPickerActivityAt, view, pointerInside, settingsOpen]);
 
   // A shortcut dictation shows its waveform unless the card is already open.
   // When the session ends, alerts that arrived meanwhile get their turn.
@@ -710,13 +810,14 @@ export default function App() {
         return;
       }
       if (Math.hypot(event.screenX - start.x, event.screenY - start.y) <= DRAG_THRESHOLD_PX) return;
+      clearPillClickTimer();
       pressed.current = null;
       dragging.current = true;
       setDocking(true);
       justDraggedUntil.current = Date.now() + POST_DRAG_COOLDOWN_MS;
       hoverLatchedUntilLeave.current = true;
       if (viewRef.current === "notice") {
-        clearActiveNotices({ keepRetract: true });
+        clearTimedNoticesOnly({ keepRetract: true });
         setHudView("notch");
       } else {
         setHudView(voiceRef.current.phase === "idle" ? "notch" : "voice");
@@ -736,9 +837,11 @@ export default function App() {
           justDraggedUntil.current = Date.now() + POST_DRAG_COOLDOWN_MS;
           hoverLatchedUntilLeave.current = true;
           setPointerInside(false);
-          clearActiveNotices();
+          clearTimedNoticesOnly();
           // A fallback draft may have arrived while the mouse was held.
-          if (viewRef.current !== "card") setHudView(voiceRef.current.phase === "idle" ? "notch" : "voice");
+          if (viewRef.current !== "card") {
+            setHudView(voiceRef.current.phase !== "idle" ? "voice" : noticesRef.current.length > 0 ? "notice" : "notch");
+          }
         });
     },
     onPointerUp(event: PointerEvent<HTMLElement>) {
@@ -757,9 +860,37 @@ export default function App() {
 
   function openCardFromHandle() {
     if (dragging.current || Date.now() <= justDraggedUntil.current) return;
+    clearPillClickTimer();
     hoverLatchedUntilLeave.current = false;
-    clearActiveNotices();
+    clearTimedNoticesOnly();
     setHudView("card");
+  }
+
+  function startPillDictation() {
+    if (dragging.current || Date.now() <= justDraggedUntil.current) return;
+    clearPillClickTimer();
+    hoverLatchedUntilLeave.current = false;
+    dictationRef.current.startFromPill();
+  }
+
+  function handlePillClick(event: MouseEvent<HTMLButtonElement>) {
+    if (dragging.current || (event.detail > 0 && Date.now() <= justDraggedUntil.current)) return;
+    const primary = settingsRef.current.voice.pillClick;
+    const runPrimary = () => (primary === "open" ? openCardFromHandle() : startPillDictation());
+    const runSecondary = () => (primary === "open" ? startPillDictation() : openCardFromHandle());
+    if (event.detail === 0) {
+      runPrimary();
+      return;
+    }
+    if (event.detail >= 2 || pillClickTimer.current !== undefined) {
+      clearPillClickTimer();
+      runSecondary();
+      return;
+    }
+    pillClickTimer.current = window.setTimeout(() => {
+      pillClickTimer.current = undefined;
+      runPrimary();
+    }, DOUBLE_CLICK_MS);
   }
 
   async function link(event: FormEvent) {
@@ -809,14 +940,36 @@ export default function App() {
     }
   }
 
-  function openThread(threadId: string) {
+  function openThread(threadId: string, options?: { fromNotice?: boolean; persistent?: boolean }) {
     setError("");
     void hud
       .openThread(threadId)
-      .then(() => collapseToNotch())
+      .then(() => {
+        if (options?.fromNotice) {
+          if (options.persistent) {
+            const next = dismissNotice(noticesRef.current, threadId);
+            noticesRef.current = next;
+            setNotices(next);
+            if (next.length > 0) {
+              setRetractingNotices([]);
+              setHudView("notice");
+              return;
+            }
+            collapseToNotch({ clearAllNotices: true });
+            return;
+          }
+          clearTimedNoticesOnly({ keepRetract: true });
+          if (noticesRef.current.length > 0) {
+            setRetractingNotices([]);
+            setHudView("notice");
+            return;
+          }
+        }
+        collapseToNotch();
+      })
       .catch((e) => {
         setError(String(e));
-        clearActiveNotices();
+        clearTimedNoticesOnly();
         setHudView("card");
       });
   }
@@ -858,12 +1011,11 @@ export default function App() {
 
   function dismissPersistent(threadId: string) {
     const next = dismissNotice(noticesRef.current, threadId);
-    if (next.length === 0) {
-      collapseToNotch();
-      return;
-    }
     noticesRef.current = next;
     setNotices(next);
+    if (next.length === 0) {
+      collapseToNotch({ clearAllNotices: true });
+    }
   }
 
   const voiceBarProps = {
@@ -902,7 +1054,7 @@ export default function App() {
         type="button"
         className="handle"
         style={handleStyle}
-        aria-label="Open Pulse"
+        aria-label={settings.voice.pillClick === "dictate" ? "Dictate" : "Open Pulse"}
         title={cold ? "Nano will load when you dictate" : undefined}
         aria-description={activity === "wait" ? "Waiting for input" : activity === "live" ? "Working" : undefined}
         hidden={isCard || isNotice || isVoice}
@@ -910,7 +1062,7 @@ export default function App() {
         onPointerEnter={(event) => handleSurfaceEnter(view, event)}
         onPointerLeave={() => handleSurfaceLeave(view)}
         onContextMenu={handleContextMenu}
-        onClick={openCardFromHandle}
+        onClick={handlePillClick}
       />
 
       <div className="skin-stage">
@@ -965,7 +1117,7 @@ export default function App() {
                   {...dragHandlers}
                   onClick={() => {
                     if (!dragging.current && Date.now() > justDraggedUntil.current) {
-                      openThread(item.threadId);
+                      openThread(item.threadId, { fromNotice: true, persistent: item.persistent });
                     }
                   }}
                 >
@@ -1064,12 +1216,19 @@ export default function App() {
               />
             </div>
           ) : choosingThread ? (
-            <TranscriptPicker key={pending.id} item={pending} count={transcripts.length} t3={t3} visible={isCard}
-              onEdit={text => setTranscripts(prev => prev.map(item => item.id === pending.id ? { ...item, text } : item))}
-              onCopied={copied => setTranscripts(prev => prev.map(item => item.id === pending.id ? { ...item, copied } : item))}
+            <TranscriptPicker key={pending.id} item={pending} t3={t3} visible={isCard}
+              onEdit={text => {
+                setLastPickerActivityAt(Date.now());
+                setTranscripts(prev => prev.map(item => item.id === pending.id ? { ...item, text, edited: true } : item));
+              }}
+              onCopied={copied => {
+                setLastPickerActivityAt(Date.now());
+                setTranscripts(prev => prev.map(item => item.id === pending.id ? { ...item, copied } : item));
+              }}
+              onInteract={() => setLastPickerActivityAt(Date.now())}
               onClose={sent => {
                 if (sent) setSentId(pending.id);
-                setTranscripts(prev => prev.filter(item => item.id !== pending.id));
+                setTranscripts([]);
               }}
             />
           ) : (

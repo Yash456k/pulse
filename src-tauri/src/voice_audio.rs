@@ -627,6 +627,15 @@ impl VoiceAudio {
         self.core.is_recording()
     }
 
+    #[cfg(windows)]
+    pub fn note_external_foreground(&self) {
+        if !self.is_recording() {
+            if let Some(target) = platform::foreground_external() {
+                *lock(&self.core.target) = Some(Remembered { target: Some(target), at: Instant::now() });
+            }
+        }
+    }
+
     /// Call at shortcut press: remembers the foreground window as the paste target if it
     /// belongs to another process, otherwise clears the target (paste then copies).
     pub fn remember_target(&self) {

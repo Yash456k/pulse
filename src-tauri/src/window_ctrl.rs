@@ -300,13 +300,23 @@ fn any_mouse_button_down() -> bool {
 pub async fn run_hit_test_loop<R: Runtime>(app: AppHandle<R>, ctrl: Arc<WindowCtrl>) {
     let mut tick = tokio::time::interval(HIT_TEST_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[cfg(windows)]
+    let mut last_fg_poll = Instant::now() - Duration::from_secs(1);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = ctrl.wake_hit_test.notified() => {}
         }
         #[cfg(windows)]
-        crate::voice_key::poll(&app);
+        {
+            crate::voice_key::poll(&app);
+            if last_fg_poll.elapsed() >= Duration::from_millis(250) {
+                last_fg_poll = Instant::now();
+                if let Some(audio) = app.try_state::<crate::voice_audio::VoiceAudio>() {
+                    audio.note_external_foreground();
+                }
+            }
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -447,21 +457,26 @@ fn run_hit_test_tick_linux<R: Runtime>(app: &AppHandle<R>, ctrl: &WindowCtrl) {
     }
 }
 
-// A voice drag must not take keyboard focus away from the editor that
-// receives the finished transcript. Normal card controls can still focus.
+// A voice drag or resting pill must not take keyboard focus away from the editor
+// that receives the finished transcript. Normal card controls can still focus.
+// Returns true when WS_EX_NOACTIVATE was just cleared (entering the card).
 #[cfg(windows)]
-pub fn preserve_voice_focus<R: Runtime>(window: &WebviewWindow<R>, preserve: bool) {
+pub fn preserve_voice_focus<R: Runtime>(window: &WebviewWindow<R>, preserve: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
     };
-    let Ok(handle) = window.hwnd() else { return };
+    let Ok(handle) = window.hwnd() else { return false };
     // SAFETY: only the activation bit of our own top-level window changes.
     unsafe {
         let ex = GetWindowLongPtrW(handle.0, GWL_EXSTYLE);
         let mask = WS_EX_NOACTIVATE as isize;
         let next = if preserve { ex | mask } else { ex & !mask };
-        if ex != next { SetWindowLongPtrW(handle.0, GWL_EXSTYLE, next); }
+        if ex != next {
+            SetWindowLongPtrW(handle.0, GWL_EXSTYLE, next);
+            return !preserve;
+        }
     }
+    false
 }
 
 #[cfg(target_os = "linux")]

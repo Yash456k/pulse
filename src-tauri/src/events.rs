@@ -3,6 +3,7 @@
 
 pub const EVT_T3_STATE: &str = "t3:state";
 pub const EVT_T3_EVENT: &str = "t3:event";
+pub const EVT_T3_DISMISS: &str = "t3:dismiss";
 pub const EVT_HUD_CONFIG: &str = "hud:config";
 pub const EVT_HUD_ACTION: &str = "hud:action";
 pub const EVT_HUD_HOVER: &str = "hud:hover";

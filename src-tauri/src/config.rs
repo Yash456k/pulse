@@ -223,6 +223,29 @@ pub fn default_config_path() -> Option<PathBuf> {
         .map(|dir| dir.config_dir().join("config.json"))
 }
 
+pub fn legacy_config_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "yash456k", "t3-pulse-hud")
+        .map(|dir| dir.config_dir().join("config.json"))
+}
+
+fn load_default_from(path: Option<&Path>, legacy_path: Option<&Path>) -> StoredConfig {
+    if let Some(p) = path {
+        if p.exists() {
+            return load_from(p);
+        }
+    }
+    if let Some(legacy) = legacy_path {
+        if legacy.exists() {
+            let cfg = load_from(legacy);
+            if let Some(p) = path {
+                let _ = save_to(p, &cfg);
+            }
+            return cfg;
+        }
+    }
+    StoredConfig::default()
+}
+
 /// Missing file: defaults. Unreadable or corrupt file: defaults, and the bad file is
 /// kept next to it as `config.json.corrupt` so nothing is silently lost.
 pub fn load_from(path: &Path) -> StoredConfig {
@@ -277,7 +300,8 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn load_default() -> Self {
         let path = default_config_path();
-        let cfg = path.as_deref().map(load_from).unwrap_or_default();
+        let legacy = legacy_config_path();
+        let cfg = load_default_from(path.as_deref(), legacy.as_deref());
         Self::new(path, cfg)
     }
 
@@ -575,6 +599,36 @@ mod tests {
         let on_disk = load_from(&dir.join("config.json"));
         assert_eq!(on_disk.t3_base_url, "https://server-b.example:3773");
         assert_eq!(on_disk.t3_bearer_token, None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_legacy_config_only_when_new_path_is_missing() {
+        let dir = tmp_dir("legacy-migrate");
+        let new_path = dir.join("pulse-companion").join("config.json");
+        let legacy_path = dir.join("t3-pulse-hud").join("config.json");
+        let legacy_cfg = StoredConfig {
+            voice_shortcut: "F9".into(),
+            t3_base_url: "https://server.example:3773".into(),
+            t3_bearer_token: Some("legacy-tok".into()),
+            edge: Edge::Right,
+            ..Default::default()
+        };
+        save_to(&legacy_path, &legacy_cfg).unwrap();
+
+        let loaded = load_default_from(Some(&new_path), Some(&legacy_path));
+        assert_eq!(loaded, legacy_cfg);
+        assert!(new_path.exists(), "should write migrated config to new path");
+        assert_eq!(load_from(&new_path), legacy_cfg);
+
+        // Once the new path exists, it takes precedence over the legacy file.
+        let newer = StoredConfig {
+            edge: Edge::Top,
+            ..legacy_cfg.clone()
+        };
+        save_to(&new_path, &newer).unwrap();
+        assert_eq!(load_default_from(Some(&new_path), Some(&legacy_path)), newer);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

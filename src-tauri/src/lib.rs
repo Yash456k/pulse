@@ -118,11 +118,18 @@ fn get_initial_state(state: State<'_, AppState>) -> InitialState {
 
 #[tauri::command]
 fn set_hit_rect(window: WebviewWindow, state: State<'_, AppState>, rect: Option<HitRect>, expanded: bool, preserve_focus: Option<bool>, notice: Option<bool>) {
-    #[cfg(any(windows, target_os = "linux"))]
-    window_ctrl::preserve_voice_focus(&window, preserve_focus.unwrap_or(false));
+    let preserve = preserve_focus.unwrap_or(false);
+    #[cfg(windows)]
+    let cleared_noactivate = window_ctrl::preserve_voice_focus(&window, preserve);
+    #[cfg(target_os = "linux")]
+    window_ctrl::preserve_voice_focus(&window, preserve);
     #[cfg(target_os = "macos")]
-    let _ = preserve_focus;
+    let _ = preserve;
     if notice == Some(true) { window_ctrl::raise_notice(&window); }
+    #[cfg(windows)]
+    if cleared_noactivate && expanded && !preserve && notice != Some(true) && window.is_visible().unwrap_or(false) {
+        let _ = window.set_focus();
+    }
     state.win.set_hit_rect(rect, expanded);
 }
 

@@ -17,15 +17,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::{ConfigStore, T3Conn};
-use crate::events::{emit, EventSink, EVT_T3_EVENT, EVT_T3_STATE};
+use crate::events::{emit, EventSink, EVT_T3_DISMISS, EVT_T3_EVENT, EVT_T3_STATE};
 use crate::t3_model::{self, Frame, ShellStore, T3StatePayload};
 
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
-/// T3's client `PING_TIMEOUT` is 15 s; ping well inside it.
-const PING_EVERY: Duration = Duration::from_secs(10);
+/// T3's client `PING_TIMEOUT` is 15 s; ping aggressively so drops recover fast.
+const PING_EVERY: Duration = Duration::from_secs(5);
 /// No frame at all (not even a Pong) for this long: the socket is dead.
-const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Coalesce `t3:state` emits while threads stream updates.
@@ -511,13 +511,15 @@ async fn run_session(
                         Frame::Chunk { request_id, values } => {
                             acks.push(t3_model::ack_frame(&request_id));
                             if t3_model::id_string(&request_id) == t3_model::SHELL_REQUEST_ID {
-                                let (toasts, became_synced) = shared.with_inner(|i| {
+                                let (toasts, dismissals, became_synced) = shared.with_inner(|i| {
                                     let was_synced = i.store.synchronized;
                                     let mut all = Vec::new();
+                                    let mut all_dismissals = Vec::new();
                                     for item in &values {
-                                        let (ev, changed) = i.store.apply(item);
-                                        all.extend(ev);
-                                        i.dirty |= changed;
+                                        let res = i.store.apply(item);
+                                        all.extend(res.events);
+                                        all_dismissals.extend(res.dismissals);
+                                        i.dirty |= res.changed;
                                     }
                                     // The first real snapshot is displayable even on servers
                                     // that don't send a separate completion marker.
@@ -528,11 +530,14 @@ async fn run_session(
                                         i.error = None;
                                         i.dirty = true;
                                     }
-                                    (all, !was_synced && i.store.synchronized)
+                                    (all, all_dismissals, !was_synced && i.store.synchronized)
                                 });
                                 if became_synced {
                                     healthy = true;
                                     shared.emit_state(sink, config);
+                                }
+                                for d in &dismissals {
+                                    emit(sink, EVT_T3_DISMISS, d);
                                 }
                                 for t in &toasts {
                                     emit(sink, EVT_T3_EVENT, t);

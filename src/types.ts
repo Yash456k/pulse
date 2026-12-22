@@ -70,6 +70,12 @@ export interface T3EventPayload {
   tone: string;
 }
 
+export interface T3DismissPayload {
+  threadId: string;
+  kinds?: NoticeKind[];
+  reason: string;
+}
+
 export interface InitialStatePayload {
   config: HudConfig;
   t3: T3StatePayload;

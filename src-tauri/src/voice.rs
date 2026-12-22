@@ -66,6 +66,17 @@ use speech_runtime::engine_paths;
 
 #[cfg(windows)]
 fn engine_paths() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    static CACHED: std::sync::OnceLock<(PathBuf, PathBuf, PathBuf)> = std::sync::OnceLock::new();
+    if let Some(paths) = CACHED.get() {
+        return Ok(paths.clone());
+    }
+    let found = find_engine_paths()?;
+    let _ = CACHED.set(found.clone());
+    Ok(found)
+}
+
+#[cfg(windows)]
+fn find_engine_paths() -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let roots = ["LOCALAPPDATA", "ProgramFiles"]
         .into_iter()
         .filter_map(|var| {
@@ -112,7 +123,7 @@ impl Worker {
         // text, vocabulary or filenames as part of the command line.
         let mut cmd = Command::new(&exe);
         #[cfg(windows)]
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x08000000 | 0x00004000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
         cmd.arg("-e")
             .arg(WORKER)
             .current_dir(exe.parent().unwrap())
@@ -287,9 +298,6 @@ impl VoiceEngine {
                     .await
                     .map_err(|_| "Could not check the speech model.")??;
             let device = match request.device {
-                // Vulkan can take seconds compiling a new audio shape on a laptop.
-                // Prefer consistent CPU latency for the two small models.
-                "auto" if matches!(request.model, "parakeet" | "nano") => "cpu",
                 "auto" | "cpu" | "gpu" => request.device,
                 _ => return Err("Invalid recognition device.".to_owned()),
             };
@@ -302,11 +310,21 @@ impl VoiceEngine {
                 }
             }
             if slot.is_none() {
-                *slot = Some(Worker::new(cpu_only)?);
+                let worker = tokio::task::spawn_blocking(move || Worker::new(cpu_only))
+                    .await
+                    .map_err(|_| "Could not start T3's local speech engine.")??;
+                *slot = Some(worker);
             }
+            let trimmed;
+            let input_pcm = if pass == Pass::Whole {
+                trimmed = trim_silence(pcm);
+                trimmed.as_slice()
+            } else {
+                pcm
+            };
             slot.as_mut()
                 .unwrap()
-                .run(&path, device, &words, pcm, pass)
+                .run(&path, device, &words, input_pcm, pass)
                 .await
         };
         let result = tokio::select! {
@@ -374,6 +392,24 @@ struct Request<'a> {
     custom_model: &'a str,
     words: &'a str,
     device: &'a str,
+}
+
+/// Trim leading/trailing digital silence (> 300 ms at abs <= 80), preserving 150 ms padding.
+fn trim_silence(pcm: &[i16]) -> Vec<i16> {
+    const THRESH: u16 = 80;
+    const MIN_TRIM: usize = 16_000 * 3 / 10; // 300 ms
+    const PAD: usize = 16_000 * 15 / 100;    // 150 ms
+    let Some(first) = pcm.iter().position(|s| s.unsigned_abs() > THRESH) else {
+        return pcm.to_vec();
+    };
+    let last = pcm.iter().rposition(|s| s.unsigned_abs() > THRESH).unwrap_or(first);
+    let start = if first > MIN_TRIM { first.saturating_sub(PAD) } else { 0 };
+    let end = if pcm.len().saturating_sub(last + 1) > MIN_TRIM {
+        (last + 1 + PAD).min(pcm.len())
+    } else {
+        pcm.len()
+    };
+    pcm[start..end].to_vec()
 }
 
 fn vocabulary(words: &str) -> Result<Vec<&str>, String> {

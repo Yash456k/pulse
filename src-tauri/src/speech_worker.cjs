@@ -7,39 +7,70 @@ const speech = require(process.env.PULSE_SPEECH_PACKAGE);
 let model, selection, session;
 const send = result => process.stdout.write("pulse:" + JSON.stringify(result) + "\n");
 
+async function loadModel(path, device) {
+  session?.dispose();
+  model?.dispose();
+  selection = session = model = undefined;
+  let params = { backend: "cpu" };
+  if (device !== "cpu") {
+    const devices = speech.getAvailableBackends();
+    const gpu = devices.find(d => d.deviceType === "gpu") ||
+      (device === "gpu" && devices.find(d => d.deviceType === "igpu"));
+    if (!gpu && device === "gpu") return { error: "No compatible GPU was found. Try CPU." };
+    if (gpu) params = { device: gpu };
+  }
+  try {
+    model = await speech.TranscribeModel.load(path, params);
+  } catch (e) {
+    if (device !== "auto" || !params.device) throw e;
+    model = await speech.TranscribeModel.load(path, { backend: "cpu" });
+  }
+  session = model.createSession({ nThreads: Math.min(8, Math.max(1, Math.floor(os.availableParallelism() / 2))) });
+  selection = JSON.stringify([path, device]);
+  return null;
+}
+
 async function recognize({ path, device, words, timed }, bytes) {
   const started = performance.now();
   const key = JSON.stringify([path, device]);
   const cold = key !== selection;
   if (cold) {
+    const loadErr = await loadModel(path, device);
+    if (loadErr) return loadErr;
+  }
+  const loaded = performance.now();
+  // An empty frame loads the model (and compiles GPU pipelines) while the user is still speaking.
+  if (!bytes.length) {
+    if (cold && model.device.deviceType !== "cpu") {
+      try {
+        await session.run(new Float32Array(4000), {});
+      } catch {
+        // Warmup is best effort; real inference will retry or fall back to CPU.
+      }
+    }
+    return { text: "", backend: model.device.deviceType, cold };
+  }
+  const pcm = new Float32Array(bytes.length / 2);
+  for (let i = 0; i < pcm.length; i++) pcm[i] = bytes.readInt16LE(2*i) / 32768;
+  const runOpts = () => {
+    const opts = timed ? { timestamps: "word" } : {};
+    if (words.length && model.supports("vocabulary")) opts.vocabulary = words;
+    return opts;
+  };
+  let transcript;
+  try {
+    transcript = await session.run(pcm, runOpts());
+  } catch (e) {
+    if (device !== "auto" || model.device.deviceType === "cpu") throw e;
+    // Runtime GPU failure (e.g. VRAM pressure): fall back transparently to CPU.
     session?.dispose();
     model?.dispose();
     selection = session = model = undefined;
-    let params = { backend: "cpu" };
-    if (device !== "cpu") {
-      const devices = speech.getAvailableBackends();
-      const gpu = devices.find(d => d.deviceType === "gpu") ||
-        (device === "gpu" && devices.find(d => d.deviceType === "igpu"));
-      if (!gpu && device === "gpu") return { error: "No compatible GPU was found. Try CPU." };
-      if (gpu) params = { device: gpu };
-    }
-    try {
-      model = await speech.TranscribeModel.load(path, params);
-    } catch (e) {
-      if (device !== "auto" || !params.device) throw e;
-      model = await speech.TranscribeModel.load(path, { backend: "cpu" });
-    }
+    model = await speech.TranscribeModel.load(path, { backend: "cpu" });
     session = model.createSession({ nThreads: Math.min(8, Math.max(1, Math.floor(os.availableParallelism() / 2))) });
     selection = key;
+    transcript = await session.run(pcm, runOpts());
   }
-  const loaded = performance.now();
-  // An empty frame loads the model while the user is still speaking.
-  if (!bytes.length) return { text: "", backend: model.device.deviceType, cold };
-  const pcm = new Float32Array(bytes.length / 2);
-  for (let i = 0; i < pcm.length; i++) pcm[i] = bytes.readInt16LE(2*i) / 32768;
-  const opts = timed ? { timestamps: "word" } : {};
-  if (words.length && model.supports("vocabulary")) opts.vocabulary = words;
-  const transcript = await session.run(pcm, opts);
   if (transcript.aborted || transcript.truncated)
     return { error: "Recording incomplete. Please try a shorter clip." };
   const time = performance.now();

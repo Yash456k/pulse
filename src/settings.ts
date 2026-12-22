@@ -26,8 +26,12 @@ export type AlertMode = "off" | "stay" | number;
 export const ALERT_DURATIONS = [3000, 6000, 12000] as const;
 export const ALERT_KINDS: readonly NoticeKind[] = ["completed", "review", "waiting", "failed"];
 
+export type PillClickAction = "open" | "dictate";
+const PILL_CLICK_ACTIONS: readonly PillClickAction[] = ["open", "dictate"];
+
 export interface VoiceSettings {
   mode: "hold" | "toggle";
+  pillClick: PillClickAction;
   mic: string;
   model: VoiceModelId;
   endpoint: string;
@@ -55,6 +59,7 @@ export function defaultSettings(): PulseSettings {
     shortcutVersion: 1,
     voice: {
       mode: "toggle",
+      pillClick: "open",
       mic: "default",
       model: "parakeet",
       endpoint: "",
@@ -106,6 +111,7 @@ export function parseSettings(raw: string | null): PulseSettings {
     shortcutVersion: 1,
     voice: {
       mode: obj.shortcutVersion === 1 && v.mode === "hold" ? "hold" : "toggle",
+      pillClick: pick(v.pillClick, PILL_CLICK_ACTIONS, base.voice.pillClick),
       mic: str(v.mic, "default", 100),
       model: pick(v.model, MODEL_IDS, base.voice.model),
       endpoint: str(v.endpoint, "", 600),

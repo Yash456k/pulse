@@ -34,7 +34,7 @@ const RATE: usize = 16_000;
 // Decode ~2.4 s of new audio per pass. The overlap gives both decodes
 // enough context around a shared word, even if a window ends mid-syllable.
 const STRIDE: usize = RATE * 24 / 10;
-const OVERLAP: usize = RATE * 18 / 10;
+const OVERLAP: usize = RATE * 16 / 10;
 const MIN_PHRASE: usize = RATE * 2;
 type Job = JoinHandle<Result<Transcript, String>>;
 
@@ -83,13 +83,18 @@ impl Background {
         let engine = self.engine.clone();
         let settings = self.settings.clone();
         let cancel = self.cancellation.clone();
+        let limit = if pass == Pass::Warm {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(12)
+        };
         self.runtime.spawn(async move {
             engine
                 .recognize_part(
                     &samples,
                     settings.request(),
                     cancel,
-                    Duration::from_secs(12),
+                    limit,
                     pass,
                 )
                 .await
@@ -196,8 +201,44 @@ impl Background {
     }
 }
 
+fn find_case_insensitive(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if let Some(pos) = haystack.find(needle) {
+        return Some((pos, pos + needle.len()));
+    }
+    if needle.is_ascii() {
+        let h_bytes = haystack.as_bytes();
+        let n_bytes = needle.as_bytes();
+        if n_bytes.len() <= h_bytes.len() {
+            for start in 0..=(h_bytes.len() - n_bytes.len()) {
+                if haystack.is_char_boundary(start)
+                    && haystack.is_char_boundary(start + n_bytes.len())
+                    && h_bytes[start..start + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+                {
+                    return Some((start, start + n_bytes.len()));
+                }
+            }
+        }
+    }
+    let lower_needle = needle.to_lowercase();
+    for (start, _) in haystack.char_indices() {
+        let mut end = start;
+        let mut matched = String::new();
+        for ch in haystack[start..].chars() {
+            matched.extend(ch.to_lowercase());
+            end += ch.len_utf8();
+            if matched.len() >= lower_needle.len() {
+                break;
+            }
+        }
+        if matched == lower_needle {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
 // Map word times back to byte positions without rebuilding the transcript
-// from tokens. This preserves punctuation, capitalization and non-Latin text.
+// from tokens. Tolerates minor casing/punctuation mismatch without dropping the whole window.
 fn anchors(window: &Window<Transcript>) -> Option<Vec<(usize, usize, String)>> {
     let mut offset = 0;
     let mut out = vec![];
@@ -206,11 +247,19 @@ fn anchors(window: &Window<Transcript>) -> Option<Vec<(usize, usize, String)>> {
         if token.is_empty() {
             continue;
         }
-        let pos = offset + window.value.text[offset..].find(token)?;
-        offset = pos + token.len();
-        let key = token
-            .trim_matches(|c: char| !c.is_alphanumeric())
-            .to_lowercase();
+        let cleaned = token.trim_matches(|c: char| !c.is_alphanumeric());
+        let found = find_case_insensitive(&window.value.text[offset..], token)
+            .or_else(|| {
+                (!cleaned.is_empty() && cleaned.len() != token.len())
+                    .then(|| find_case_insensitive(&window.value.text[offset..], cleaned))
+                    .flatten()
+            });
+        let Some((rel_pos, rel_end)) = found else {
+            continue;
+        };
+        offset += rel_end;
+        let _ = rel_pos;
+        let key = cleaned.to_lowercase();
         if !key.is_empty() && to >= from {
             out.push((
                 window.start / 16 + (*from as usize + *to as usize) / 2,
@@ -219,31 +268,122 @@ fn anchors(window: &Window<Transcript>) -> Option<Vec<(usize, usize, String)>> {
             ));
         }
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
-// Match the same spoken word in both timelines, favoring the center of the
-// overlap. Matching by text alone would collapse intentional repetitions.
-fn seam(left: &Window<Transcript>, right: &Window<Transcript>) -> Option<(usize, usize)> {
-    let words = anchors(right)?;
-    let center = (left.end + right.start) / 32;
-    let mut best = None;
-    for (time, end, key) in anchors(left)? {
-        if time < right.start / 16 + 120 || time + 120 > left.end / 16 {
-            continue;
-        }
-        for (next_time, next_end, next_key) in &words {
-            let drift = time.abs_diff(*next_time);
-            if &key != next_key || drift > 160 {
-                continue;
-            }
-            let cost = time.abs_diff(center) + drift * 3;
-            if best.map_or(true, |(score, _, _)| cost < score) {
-                best = Some((cost, end, *next_end));
+fn text_words(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_word = false;
+    let mut start = 0;
+    for (idx, ch) in text.char_indices() {
+        let is_w = ch.is_alphanumeric() || ch == '\'';
+        if is_w && !in_word {
+            in_word = true;
+            start = idx;
+        } else if !is_w && in_word {
+            in_word = false;
+            let key = text[start..idx].trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            if !key.is_empty() {
+                out.push((idx, key));
             }
         }
     }
-    best.map(|(_, a, b)| (a, b))
+    if in_word {
+        let end = text.len();
+        let key = text[start..end].trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if !key.is_empty() {
+            out.push((end, key));
+        }
+    }
+    out
+}
+
+fn text_overlap_seam(left_text: &str, right_text: &str) -> Option<(usize, usize)> {
+    let left_all = text_words(left_text);
+    let right_all = text_words(right_text);
+    if left_all.len() < 2 || right_all.len() < 2 {
+        return None;
+    }
+    let left_tail_start = left_all.len().saturating_sub(10);
+    let left_tail = &left_all[left_tail_start..];
+    let right_head_len = right_all.len().min(10);
+    let right_head = &right_all[..right_head_len];
+    let max_k = left_tail.len().min(right_head.len());
+    for k in (2..=max_k).rev() {
+        for li in 0..=(left_tail.len() - k) {
+            for ri in 0..=(right_head.len() - k) {
+                let matched = (0..k).all(|d| left_tail[li + d].1 == right_head[ri + d].1);
+                if matched {
+                    // Cut after the first word of the matched overlap so the right window
+                    // supplies the cleaner mid-sentence continuation without fake boundary punctuation.
+                    return Some((left_tail[li].0, right_head[ri].0));
+                }
+            }
+        }
+    }
+    None
+}
+
+// Match the same spoken phrase/word in both timelines, favoring bigrams and the
+// center of the overlap. Falls back to contiguous text overlap (>= 2 words) if
+// timestamps drifted past 350 ms or were omitted.
+fn seam(left: &Window<Transcript>, right: &Window<Transcript>) -> Option<(usize, usize)> {
+    if let (Some(left_words), Some(right_words)) = (anchors(left), anchors(right)) {
+        let center = (left.end + right.start) / 32;
+        let min_t = right.start / 16 + 60;
+        let max_t = left.end / 16;
+        let mut best_bigram: Option<(usize, usize, usize)> = None;
+        if left_words.len() >= 2 && right_words.len() >= 2 {
+            for li in 0..(left_words.len() - 1) {
+                let (t1, end1, ref k1) = left_words[li];
+                let (t2, _, ref k2) = left_words[li + 1];
+                if t2 < min_t || t1 + 60 > max_t {
+                    continue;
+                }
+                for ri in 0..(right_words.len() - 1) {
+                    let (nt1, nend1, ref nk1) = right_words[ri];
+                    let (nt2, _, ref nk2) = right_words[ri + 1];
+                    if k1 != nk1 || k2 != nk2 {
+                        continue;
+                    }
+                    let drift1 = t1.abs_diff(nt1);
+                    let drift2 = t2.abs_diff(nt2);
+                    if drift1 > 350 || drift2 > 350 {
+                        continue;
+                    }
+                    let cost = t1.abs_diff(center) + (drift1 + drift2) * 2;
+                    if best_bigram.map_or(true, |(score, _, _)| cost < score) {
+                        // Cut after the first word of the bigram to avoid fake end-of-window punctuation on left.
+                        best_bigram = Some((cost, end1, nend1));
+                    }
+                }
+            }
+        }
+        if let Some((_, a, b)) = best_bigram {
+            return Some((a, b));
+        }
+
+        let mut best = None;
+        for (time, end, key) in left_words {
+            if time < min_t || time + 60 > max_t {
+                continue;
+            }
+            for &(next_time, next_end, ref next_key) in &right_words {
+                let drift = time.abs_diff(next_time);
+                if &key != next_key || drift > 350 {
+                    continue;
+                }
+                let cost = time.abs_diff(center) + drift * 3;
+                if best.map_or(true, |(score, _, _)| cost < score) {
+                    best = Some((cost, end, next_end));
+                }
+            }
+        }
+        if let Some((_, a, b)) = best {
+            return Some((a, b));
+        }
+    }
+    text_overlap_seam(&left.value.text, &right.value.text)
 }
 
 fn stitch(parts: &[Window<Transcript>]) -> Option<Transcript> {
@@ -453,7 +593,57 @@ mod tests {
             "Please check the server server log files again."
         );
         windows[1].value.words.clear();
+        // Text-overlap fallback still stitches when contiguous >= 2 words overlap ("server log").
+        assert_eq!(
+            stitch(&windows).unwrap().text,
+            "Please check the server server log files again."
+        );
+        windows[1].value.text = "Completely different tail.".into();
         assert!(stitch(&windows).is_none());
+    }
+
+    #[test]
+    fn tolerates_250ms_drift_casing_punctuation_and_prefers_bigram_over_single_word() {
+        let mut a = part("Take the first the blue route now.");
+        a.words = vec![
+            ("the".into(), 600, 750),
+            ("first".into(), 760, 950),
+            ("the".into(), 980, 1100),
+            ("blue".into(), 1120, 1340),
+            ("route".into(), 1360, 1600),
+            ("now.".into(), 1620, 1900),
+        ];
+        // Shifted +250 ms and changed casing/punctuation ("Blue," vs "blue").
+        let mut b = part("BLUE, route now and stop.");
+        b.words = vec![
+            ("Blue,".into(), 370, 590),
+            ("route".into(), 610, 850),
+            ("now".into(), 870, 1150),
+            ("and".into(), 1180, 1360),
+            ("stop.".into(), 1380, 1650),
+        ];
+        let windows = [
+            Window { start: 0, end: 2 * RATE, value: a },
+            Window { start: RATE, end: 3 * RATE, value: b },
+        ];
+        assert_eq!(
+            stitch(&windows).unwrap().text,
+            "Take the first the blue route now and stop."
+        );
+    }
+
+    #[test]
+    fn anchors_skips_unmatched_token_instead_of_dropping_window() {
+        let mut a = part("Check foo bar baz ok.");
+        a.words = vec![
+            ("Check".into(), 100, 250),
+            ("missingtoken".into(), 260, 300),
+            ("bar".into(), 310, 500),
+            ("baz".into(), 520, 750),
+        ];
+        let w = Window { start: 0, end: 2 * RATE, value: a };
+        let parsed = anchors(&w).unwrap();
+        assert_eq!(parsed.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), vec!["check", "bar", "baz"]);
     }
 
     #[tokio::test]

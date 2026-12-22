@@ -8,8 +8,8 @@
 
 Leave T3 Code running and switch to something else. Pulse sits at the center of a screen edge. When an agent finishes, needs review, asks a question or fails, a small notification appears. Click it to jump back into that conversation in T3 Code Desktop.
 
-- **Choose what interrupts you.** Set a different duration for each alert, keep it until dismissed, or turn it off. Routine work stays quiet.
-- **See what’s still running.** Open the pill for your threads, groups, timers and pull requests. Working starts expanded. Settled stays tucked away.
+- **Choose what interrupts you.** Set a different duration for each alert, keep it until dismissed, or turn it off. Opening a thread in T3 Code clears its alert here too.
+- **See what’s still running.** Click the pill for your threads, groups, timers and pull requests. Working starts expanded. Settled stays tucked away.
 - **Reply without switching windows.** Type a prompt, dictate a draft or queue a follow-up on a busy thread.
 - **Move it while you talk.** Drag the pill or recording meter to another edge. Click outside the open card to collapse it. Quit from Settings or the tray.
 
@@ -38,11 +38,12 @@ Open **Settings → Voice** and choose a speech model or a local endpoint. The m
 | Action | Windows | Linux and macOS |
 | --- | --- | --- |
 | Start or finish dictation | Ctrl + left Alt | F8 |
+| Dictate from the pill | Double-click | Double-click |
 | Change the shortcut | Settings → Voice | Settings → Voice |
 | Auto delivery | Clipboard and paste into a focused editor, otherwise the thread picker when paired | Clipboard and thread picker when paired |
 | Mute other apps during recording | Optional | Unavailable |
 
-Tap once to start and again to finish, or choose hold-to-talk. Each take lasts up to 90 seconds. The mic inside the open card appends to a draft. **Thread** is an explicit opt-in that immediately starts a full-access run in the pinned or most recent project. Choose **Draft** to review text first.
+Tap once to start and again to finish, or choose hold-to-talk. **Settings → Voice → Pill click** swaps the pill’s single and double click. Each take lasts up to 90 seconds. The mic inside the open card appends to a draft. **Thread** is an explicit opt-in that immediately starts a full-access run in the pinned or most recent project. Choose **Draft** to review text first.
 
 ### Speech options
 

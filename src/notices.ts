@@ -84,3 +84,19 @@ export function nextNoticeExpiry(current: readonly NoticeItem[]): number | null 
 export function dismissNotice(current: readonly NoticeItem[], threadId: string): NoticeItem[] {
   return current.filter((item) => item.threadId !== threadId);
 }
+
+export function dismissMatchingNotices(
+  current: readonly NoticeItem[],
+  threadId: string,
+  kinds?: readonly NoticeKind[],
+): NoticeItem[] {
+  return current.filter((item) => {
+    if (item.threadId !== threadId) return true;
+    if (!kinds || kinds.length === 0) return false;
+    return !kinds.includes(item.kind);
+  });
+}
+
+export function clearTimedNotices(current: readonly NoticeItem[]): NoticeItem[] {
+  return current.filter((item) => item.persistent);
+}

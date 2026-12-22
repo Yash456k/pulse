@@ -10,6 +10,7 @@ export interface PendingTranscript {
   id: number;
   text: string;
   copied: string | null;
+  edited?: boolean;
 }
 
 type Section = ReturnType<typeof threadSection>;
@@ -22,15 +23,15 @@ const disclosures = [["working", "Working"], ["settled", "Settled"]] as const;
 
 interface Props {
   item: PendingTranscript;
-  count: number;
   t3?: T3StatePayload;
   visible: boolean;
   onEdit: (text: string) => void;
   onCopied: (text: string) => void;
+  onInteract?: () => void;
   onClose: (sent: boolean) => void;
 }
 
-export function TranscriptPicker({ item, count, t3, visible, onEdit, onCopied, onClose }: Props) {
+export function TranscriptPicker({ item, t3, visible, onEdit, onCopied, onInteract, onClose }: Props) {
   const [choices, setChoices] = useState<hud.ThreadChoice[]>([]);
   // undefined means no choice, null is an explicit new-thread selection.
   // The section is kept so a thread that changes state must be chosen again.
@@ -79,12 +80,14 @@ export function TranscriptPicker({ item, count, t3, visible, onEdit, onCopied, o
   const queued = !!chosen?.running;
 
   function choose(next: typeof target) {
+    onInteract?.();
     setTarget(next);
     setNotice("");
     setError("");
   }
 
   function toggle(section: "working" | "settled", container: HTMLElement | null) {
+    onInteract?.();
     const opening = !expanded[section];
     setExpanded(previous => ({ ...previous, [section]: opening }));
     // A hidden row must never remain the destination.
@@ -136,7 +139,7 @@ export function TranscriptPicker({ item, count, t3, visible, onEdit, onCopied, o
     <section className="content-wrap transcript-picker" aria-label="Send dictation">
       <div className="transcript-box">
         <textarea aria-label="Transcript" data-dictation-target value={item.text} readOnly={!!pending}
-          onChange={event => onEdit(event.target.value)} />
+          onChange={event => { onInteract?.(); onEdit(event.target.value); }} />
         <button type="button" aria-label="Copy transcript" disabled={!!pending || !item.text.trim()}
           onClick={() => void deliver("copy")} title="Copy transcript">
           {isCopied ? <ClipboardCheck size={14} /> : <Copy size={14} />}
@@ -146,7 +149,7 @@ export function TranscriptPicker({ item, count, t3, visible, onEdit, onCopied, o
       <div className="thread-tools">
         <label className="thread-filter"><Search size={14} aria-hidden="true" />
           <input aria-label="Find a thread" placeholder="Find a thread…" value={query} disabled={!!pending}
-            onChange={e => { setQuery(e.target.value); choose(undefined); }} />
+            onChange={e => { onInteract?.(); setQuery(e.target.value); choose(undefined); }} />
         </label>
         <button type="button" className="new-thread" aria-label="New thread" aria-description="Full access"
           aria-pressed={target === null} disabled={!!pending} title="Start a new thread with full access"
@@ -180,7 +183,7 @@ export function TranscriptPicker({ item, count, t3, visible, onEdit, onCopied, o
       ) : null}
       <div className="picker-actions">
         <button type="button" disabled={!!pending} onClick={() => onClose(false)}>Done</button>
-        <small aria-live="polite">{notice || (count > 1 ? `${count} drafts` : "")}</small>
+        <small aria-live="polite">{notice}</small>
         <button type="button" className="picker-send" title={queued ? "Queue after the current run" : "Send message"} disabled={!canSend || !!pending}
           onClick={() => void deliver("send")}>
           {pending === "send" ? "Sending…" : queued ? "Queue" : "Send"} <ArrowUp size={14} />

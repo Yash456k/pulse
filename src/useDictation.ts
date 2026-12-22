@@ -30,6 +30,7 @@ export const IDLE_SESSION: VoiceSession = {
 };
 
 const DONE_VISIBLE_MS = 2400;
+const NO_SPEECH_MS = 1000;
 
 export function isCapturing(phase: VoicePhase) {
   return phase === "starting" || phase === "recording";
@@ -103,7 +104,7 @@ export function useDictation(options: Options) {
     return chosen;
   }
 
-  async function start(source: VoiceSource) {
+  async function start(source: VoiceSource, modeOverride?: "hold" | "toggle") {
     const current = ref.current;
     if (isBusy(current.phase) || opts.current.isTestBusy()) return;
     // A transcript that never arrived anywhere is kept in the draft, never dropped.
@@ -119,7 +120,7 @@ export function useDictation(options: Options) {
       id,
       phase: "starting",
       source,
-      mode: source === "mic" ? "toggle" : voice.mode,
+      mode: modeOverride ?? (source === "mic" ? "toggle" : voice.mode),
       destination: source === "mic" ? "draft" : resolveDestination(),
       model: voice.model,
       startedAt: Date.now(),
@@ -156,7 +157,7 @@ export function useDictation(options: Options) {
     window.clearTimeout(doneTimer.current);
     doneTimer.current = window.setTimeout(() => {
       if (alive(id) && ref.current.phase === "error" && !ref.current.text) cancel();
-    }, 3000);
+    }, NO_SPEECH_MS);
   }
 
   async function finish() {
@@ -303,6 +304,12 @@ export function useDictation(options: Options) {
     else if (!isBusy(current.phase)) void start("mic");
   }
 
+  function startFromPill() {
+    const current = ref.current;
+    if (isCapturing(current.phase)) void finish();
+    else if (!isBusy(current.phase)) void start("hotkey", "toggle");
+  }
+
   function handleHotkey({ action }: VoiceHotkeyPayload) {
     const current = ref.current;
     if (action === "cancel") {
@@ -326,5 +333,5 @@ export function useDictation(options: Options) {
     if (ref.current.phase !== "idle") void hud.voiceCancel().catch(() => {});
   }, []);
 
-  return { session, ref, finish, cancel, retry, copy, editInPulse, toggleMic, handleHotkey };
+  return { session, ref, finish, cancel, retry, copy, editInPulse, toggleMic, startFromPill, handleHotkey };
 }

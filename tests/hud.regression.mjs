@@ -72,7 +72,7 @@ function initTauriBridge(initial) {
     voice_nano_ready: () => false,
     voice_models: () => v.models,
     voice_shortcut_ready: () => v.shortcutReady,
-    voice_get_shortcut: () => ({ shortcut: v.shortcut ?? "Ctrl+Alt", ready: v.shortcutReady }),
+    voice_get_shortcut: () => ({ shortcut: v.shortcut ?? "Ctrl+Alt", ready: v.shortcutReady, platform: v.platform }),
     voice_capture_shortcut: ({active}) => { v.capturingShortcut = active; },
     voice_set_shortcut: ({shortcut}) => {
       v.shortcut = shortcut;

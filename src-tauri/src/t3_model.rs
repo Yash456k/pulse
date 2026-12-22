@@ -212,7 +212,8 @@ pub fn subscribe_shell_frame() -> String {
         json!({
             "requestCompletionMarker": true,
             "omitIdleSubagents": true,
-            "omitOlderSettled": true
+            "omitOlderSettled": true,
+            "acceptShellDeltas": true
         }),
     )
 }
@@ -682,9 +683,22 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn is_hidden(thread: &Value) -> bool {
+fn is_subagent(thread: &Value) -> bool {
+    thread
+        .get("lineage")
+        .and_then(Value::as_object)
+        .and_then(|l| l.get("relationshipToParent"))
+        .and_then(Value::as_str)
+        == Some("subagent")
+}
+
+fn is_archived_or_deleted(thread: &Value) -> bool {
     let set = |k: &str| thread.get(k).is_some_and(|v| !v.is_null());
-    if set("archivedAt") || set("deletedAt") {
+    set("archivedAt") || set("deletedAt")
+}
+
+fn is_hidden(thread: &Value) -> bool {
+    if is_archived_or_deleted(thread) {
         return true;
     }
     if let Some(lineage) = thread.get("lineage").and_then(Value::as_object) {
@@ -699,6 +713,106 @@ fn is_hidden(thread: &Value) -> bool {
         }
     }
     false
+}
+
+fn parse_rfc3339_ms(v: Option<&Value>) -> Option<i64> {
+    v.and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis())
+}
+
+fn last_visited_ms(t: &Value) -> Option<i64> {
+    parse_rfc3339_ms(t.get("lastVisitedAt"))
+}
+
+fn opened_at_ms(t: &Value) -> Option<i64> {
+    let raw = t.get("opens")?.get("openedAt")?;
+    raw.as_i64()
+        .or_else(|| raw.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| raw.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as i64))
+}
+
+fn latest_run_completed_ms(t: &Value) -> Option<i64> {
+    parse_rfc3339_ms(t.get("latestRunCompletedAt"))
+}
+
+fn updated_ms(t: &Value) -> Option<i64> {
+    parse_rfc3339_ms(t.get("updatedAt"))
+}
+
+fn is_already_visited_completion(t: &Value) -> bool {
+    let Some(visited) = last_visited_ms(t) else { return false };
+    let Some(done_at) = latest_run_completed_ms(t).or_else(|| updated_ms(t)) else { return false };
+    visited >= done_at
+}
+
+fn is_already_visited_failure(t: &Value) -> bool {
+    let Some(visited) = last_visited_ms(t) else { return false };
+    let Some(failed_at) = latest_run_completed_ms(t).or_else(|| updated_ms(t)) else { return false };
+    visited >= failed_at
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct T3DismissPayload {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ApplyResult {
+    pub events: Vec<T3EventPayload>,
+    pub dismissals: Vec<T3DismissPayload>,
+    pub changed: bool,
+}
+
+impl ApplyResult {
+    fn empty(changed: bool) -> Self {
+        Self { events: Vec::new(), dismissals: Vec::new(), changed }
+    }
+}
+
+fn dismiss_all(thread_id: &str, reason: &str) -> T3DismissPayload {
+    T3DismissPayload { thread_id: thread_id.into(), kinds: None, reason: reason.into() }
+}
+
+fn dismiss_kinds(thread_id: &str, kinds: &[&str], reason: &str) -> T3DismissPayload {
+    T3DismissPayload {
+        thread_id: thread_id.into(),
+        kinds: Some(kinds.iter().map(|k| (*k).into()).collect()),
+        reason: reason.into(),
+    }
+}
+
+fn subagent_parent_ids(sub: &Value) -> Vec<String> {
+    let Some(lineage) = sub.get("lineage").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["parentThreadId", "rootThreadId"] {
+        if let Some(id) = lineage.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing| existing == id) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn with_subagent_request(thread: &Value, sub_req: Option<&Value>) -> Value {
+    if PendingRequest::of(thread).is_some() {
+        return thread.clone();
+    }
+    let Some(req) = sub_req else {
+        return thread.clone();
+    };
+    let mut cloned = thread.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.insert("pendingRuntimeRequest".into(), req.clone());
+    }
+    cloned
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -770,6 +884,7 @@ pub struct ThreadChoice {
 pub struct ShellStore {
     pub projects: Vec<ProjectInfo>,
     pub threads: HashMap<String, Value>,
+    pub subagents: HashMap<String, Value>,
     /// True once the server said `synchronized` on the current subscription.
     pub synchronized: bool,
     /// True once any subscription has synchronized; a later snapshot (reconnect)
@@ -787,73 +902,255 @@ impl ShellStore {
         *self = Self::default();
     }
 
-    /// Applies one shell stream item. Returns the toasts it caused and whether the
+    fn subagent_pending_raw(&self, parent_id: &str) -> Option<Value> {
+        let mut best_approval: Option<(String, Value)> = None;
+        let mut best_input: Option<(String, Value)> = None;
+        for (sub_id, sub) in &self.subagents {
+            let matches_parent = sub.get("lineage").and_then(Value::as_object).is_some_and(|l| {
+                l.get("parentThreadId").and_then(Value::as_str) == Some(parent_id)
+                    || l.get("rootThreadId").and_then(Value::as_str) == Some(parent_id)
+            });
+            if !matches_parent {
+                continue;
+            }
+            let Some(req) = PendingRequest::of(sub) else { continue };
+            let Some(mut raw_req) = sub.get("pendingRuntimeRequest").filter(|v| v.is_object()).cloned() else {
+                continue;
+            };
+            // Namespace the request id when absent or to keep attentionKey unique per subagent.
+            if let Some(obj) = raw_req.as_object_mut() {
+                let id_val = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|id| format!("sub:{sub_id}:{id}"))
+                    .unwrap_or_else(|| {
+                        let created = obj.get("createdAt").and_then(Value::as_str).unwrap_or("req");
+                        format!("sub:{sub_id}:{created}")
+                    });
+                obj.insert("id".into(), Value::String(id_val));
+            }
+            match req {
+                PendingRequest::Approval { .. } => {
+                    if best_approval.as_ref().map_or(true, |(id, _)| sub_id < id) {
+                        best_approval = Some((sub_id.clone(), raw_req));
+                    }
+                }
+                PendingRequest::UserInput { .. } => {
+                    if best_input.as_ref().map_or(true, |(id, _)| sub_id < id) {
+                        best_input = Some((sub_id.clone(), raw_req));
+                    }
+                }
+            }
+        }
+        best_approval.or(best_input).map(|(_, v)| v)
+    }
+
+    fn effective_thread(&self, id: &str, thread: &Value) -> Value {
+        let sub_req = self.subagent_pending_raw(id);
+        with_subagent_request(thread, sub_req.as_ref())
+    }
+
+    fn apply_subagent_change(
+        &self,
+        parents: Vec<String>,
+        prev_reqs: HashMap<String, Option<Value>>,
+    ) -> ApplyResult {
+        if !self.synchronized {
+            return ApplyResult::empty(false);
+        }
+        let mut events = Vec::new();
+        let mut dismissals = Vec::new();
+        let mut changed = false;
+        for parent_id in parents {
+            let Some(parent) = self.threads.get(&parent_id) else { continue };
+            let old_sub = prev_reqs.get(&parent_id).and_then(|o| o.as_ref());
+            let new_sub = self.subagent_pending_raw(&parent_id);
+            if old_sub == new_sub.as_ref() {
+                continue;
+            }
+            let prev_eff = with_subagent_request(parent, old_sub);
+            let next_eff = with_subagent_request(parent, new_sub.as_ref());
+            let ev = transition_events(&prev_eff, &next_eff);
+            let dm = dismissal_events(&prev_eff, &next_eff);
+            if !ev.is_empty() || !dm.is_empty() {
+                changed = true;
+            } else if PendingRequest::of(parent).is_none() {
+                changed = true;
+            }
+            events.extend(ev);
+            dismissals.extend(dm);
+        }
+        ApplyResult { events, dismissals, changed }
+    }
+
+    /// Applies one shell stream item. Returns emitted events, dismissals, and whether the
     /// visible state changed.
-    pub fn apply(&mut self, item: &Value) -> (Vec<T3EventPayload>, bool) {
+    pub fn apply(&mut self, item: &Value) -> ApplyResult {
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
         match kind {
             "synchronized" => {
                 let changed = !self.synchronized;
                 self.synchronized = true;
                 self.had_baseline = true;
-                (Vec::new(), changed)
+                ApplyResult::empty(changed)
             }
             "snapshot" => {
                 let snap = item.get("snapshot").unwrap_or(&Value::Null);
                 if item.get("resolvedRepositoryIdentityRoots").is_some_and(|v| !v.is_null()) {
-                    (Vec::new(), self.apply_enrichment_snapshot(snap))
+                    ApplyResult::empty(self.apply_enrichment_snapshot(snap))
                 } else {
-                    (self.apply_snapshot(snap), true)
+                    let (events, dismissals) = self.apply_snapshot(snap);
+                    ApplyResult { events, dismissals, changed: true }
                 }
             }
             "project.updated" => {
                 if let Some(p) = item.get("project") {
                     self.upsert_project(p);
                 }
-                (Vec::new(), true)
+                ApplyResult::empty(true)
             }
             "project.removed" => {
                 let id = item.get("projectId").map(id_string).unwrap_or_default();
                 self.projects.retain(|p| p.id != id);
-                (Vec::new(), true)
+                ApplyResult::empty(true)
             }
             "thread.updated" => {
-                let Some(thread) = item.get("thread") else { return (Vec::new(), false) };
+                let Some(thread) = item.get("thread") else { return ApplyResult::empty(false) };
                 let archived = item.get("location").and_then(Value::as_str) == Some("archive");
                 let id = thread.get("id").map(id_string).unwrap_or_default();
                 if id.is_empty() {
-                    return (Vec::new(), false);
+                    return ApplyResult::empty(false);
+                }
+                if is_subagent(thread) {
+                    let old_sub = self.subagents.get(&id).cloned();
+                    let mut parents = old_sub.as_ref().map(subagent_parent_ids).unwrap_or_default();
+                    for p in subagent_parent_ids(thread) {
+                        if !parents.contains(&p) {
+                            parents.push(p);
+                        }
+                    }
+                    let prev_reqs: HashMap<String, Option<Value>> = parents
+                        .iter()
+                        .map(|p| (p.clone(), self.subagent_pending_raw(p)))
+                        .collect();
+                    if archived || is_archived_or_deleted(thread) {
+                        self.subagents.remove(&id);
+                    } else {
+                        self.subagents.insert(id, thread.clone());
+                    }
+                    return self.apply_subagent_change(parents, prev_reqs);
                 }
                 if archived || is_hidden(thread) {
-                    return (Vec::new(), self.threads.remove(&id).is_some());
+                    let removed = self.threads.remove(&id).is_some();
+                    let dismissals = if removed && self.synchronized {
+                        vec![dismiss_all(&id, "removed")]
+                    } else {
+                        Vec::new()
+                    };
+                    return ApplyResult { events: Vec::new(), dismissals, changed: removed };
                 }
+                let sub_req = self.subagent_pending_raw(&id);
                 let prev = self.threads.insert(id.clone(), thread.clone());
-                (self.transition(prev.as_ref(), thread), true)
+                let prev_eff = prev.as_ref().map(|p| with_subagent_request(p, sub_req.as_ref()));
+                let next_eff = with_subagent_request(thread, sub_req.as_ref());
+                let events = self.transition(prev_eff.as_ref(), &next_eff);
+                let dismissals = match prev_eff.as_ref() {
+                    Some(p) if self.synchronized => dismissal_events(p, &next_eff),
+                    _ => Vec::new(),
+                };
+                ApplyResult { events, dismissals, changed: true }
             }
             "thread.patched" => {
                 let id = item.get("threadId").map(id_string).unwrap_or_default();
-                let Some(patch) = item.get("patch").and_then(Value::as_object) else { return (Vec::new(), false) };
-                if item.get("location").and_then(Value::as_str) == Some("archive") {
-                    return (Vec::new(), self.threads.remove(&id).is_some());
+                let Some(patch) = item.get("patch").and_then(Value::as_object) else {
+                    return ApplyResult::empty(false);
+                };
+                let archive = item.get("location").and_then(Value::as_str) == Some("archive");
+                if let Some(prev_sub) = self.subagents.get(&id).cloned() {
+                    let mut parents = subagent_parent_ids(&prev_sub);
+                    let prev_reqs: HashMap<String, Option<Value>> = parents
+                        .iter()
+                        .map(|p| (p.clone(), self.subagent_pending_raw(p)))
+                        .collect();
+                    if archive {
+                        self.subagents.remove(&id);
+                    } else {
+                        let mut next = prev_sub;
+                        merge_patch(&mut next, patch);
+                        for p in subagent_parent_ids(&next) {
+                            if !parents.contains(&p) {
+                                parents.push(p);
+                            }
+                        }
+                        if is_archived_or_deleted(&next) || !is_subagent(&next) {
+                            self.subagents.remove(&id);
+                        } else {
+                            self.subagents.insert(id, next);
+                        }
+                    }
+                    let mut all_prev_reqs = prev_reqs;
+                    for p in &parents {
+                        all_prev_reqs.entry(p.clone()).or_insert_with(|| self.subagent_pending_raw(p));
+                    }
+                    return self.apply_subagent_change(parents, all_prev_reqs);
+                }
+                if archive {
+                    let removed = self.threads.remove(&id).is_some();
+                    let dismissals = if removed && self.synchronized {
+                        vec![dismiss_all(&id, "removed")]
+                    } else {
+                        Vec::new()
+                    };
+                    return ApplyResult { events: Vec::new(), dismissals, changed: removed };
                 }
                 let Some(prev) = self.threads.get(&id).cloned() else {
                     // A patch for a thread we never saw: nothing to merge onto.
-                    return (Vec::new(), false);
+                    return ApplyResult::empty(false);
                 };
                 let mut next = prev.clone();
                 merge_patch(&mut next, patch);
                 if is_hidden(&next) {
                     self.threads.remove(&id);
-                    return (Vec::new(), true);
+                    let dismissals = if self.synchronized {
+                        vec![dismiss_all(&id, "removed")]
+                    } else {
+                        Vec::new()
+                    };
+                    return ApplyResult { events: Vec::new(), dismissals, changed: true };
                 }
-                self.threads.insert(id, next.clone());
-                (self.transition(Some(&prev), &next), true)
+                let sub_req = self.subagent_pending_raw(&id);
+                let prev_eff = with_subagent_request(&prev, sub_req.as_ref());
+                let next_eff = with_subagent_request(&next, sub_req.as_ref());
+                self.threads.insert(id, next);
+                let events = self.transition(Some(&prev_eff), &next_eff);
+                let dismissals = if self.synchronized {
+                    dismissal_events(&prev_eff, &next_eff)
+                } else {
+                    Vec::new()
+                };
+                ApplyResult { events, dismissals, changed: true }
             }
             "thread.removed" => {
                 let id = item.get("threadId").map(id_string).unwrap_or_default();
-                (Vec::new(), self.threads.remove(&id).is_some())
+                if let Some(old_sub) = self.subagents.get(&id).cloned() {
+                    let parents = subagent_parent_ids(&old_sub);
+                    let prev_reqs: HashMap<String, Option<Value>> = parents
+                        .iter()
+                        .map(|p| (p.clone(), self.subagent_pending_raw(p)))
+                        .collect();
+                    self.subagents.remove(&id);
+                    return self.apply_subagent_change(parents, prev_reqs);
+                }
+                let removed = self.threads.remove(&id).is_some();
+                let dismissals = if removed && self.synchronized {
+                    vec![dismiss_all(&id, "removed")]
+                } else {
+                    Vec::new()
+                };
+                ApplyResult { events: Vec::new(), dismissals, changed: removed }
             }
-            _ => (Vec::new(), false),
+            _ => ApplyResult::empty(false),
         }
     }
 
@@ -869,40 +1166,66 @@ impl ShellStore {
         changed
     }
 
-    fn apply_snapshot(&mut self, snap: &Value) -> Vec<T3EventPayload> {
+    fn apply_snapshot(&mut self, snap: &Value) -> (Vec<T3EventPayload>, Vec<T3DismissPayload>) {
         self.projects.clear();
         if let Some(projects) = snap.get("projects").and_then(Value::as_array) {
             for p in projects {
                 self.upsert_project(p);
             }
         }
+        let old_sub_reqs: HashMap<String, Option<Value>> = self
+            .threads
+            .keys()
+            .map(|id| (id.clone(), self.subagent_pending_raw(id)))
+            .collect();
         let old = std::mem::take(&mut self.threads);
+        self.subagents.clear();
         if let Some(threads) = snap.get("threads").and_then(Value::as_array) {
             for t in threads {
+                let Some(id) = t.get("id").map(id_string).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if is_subagent(t) {
+                    if !is_archived_or_deleted(t) {
+                        self.subagents.insert(id, t.clone());
+                    }
+                    continue;
+                }
                 if is_hidden(t) {
                     continue;
                 }
-                if let Some(id) = t.get("id").map(id_string).filter(|s| !s.is_empty()) {
-                    self.threads.insert(id, t.clone());
-                }
+                self.threads.insert(id, t.clone());
             }
         }
         if !self.had_baseline {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        // Reconnect: surface completed / needs-attention changes that happened offline.
+        // Reconnect: surface offline changes and clear anything resolved/visited/removed offline.
         let mut out = Vec::new();
+        let mut dismissals = Vec::new();
+        let mut old_ids: Vec<&String> = old.keys().collect();
+        old_ids.sort();
+        for id in old_ids {
+            if !self.threads.contains_key(id) {
+                dismissals.push(dismiss_all(id, "removed"));
+            }
+        }
         let mut ids: Vec<&String> = self.threads.keys().collect();
         ids.sort();
         for id in ids {
-            let next = &self.threads[id];
+            let next_eff = self.effective_thread(id, &self.threads[id]);
             if let Some(prev) = old.get(id) {
-                out.extend(transition_events(prev, next));
-            } else if StatusView::of(next).waiting {
-                out.extend(transition_events(&Value::Null, next));
+                let prev_eff = with_subagent_request(
+                    prev,
+                    old_sub_reqs.get(id).and_then(|o| o.as_ref()),
+                );
+                out.extend(transition_events(&prev_eff, &next_eff));
+                dismissals.extend(dismissal_events(&prev_eff, &next_eff));
+            } else if StatusView::of(&next_eff).waiting {
+                out.extend(transition_events(&Value::Null, &next_eff));
             }
         }
-        out
+        (out, dismissals)
     }
 
     fn upsert_project(&mut self, p: &Value) {
@@ -983,8 +1306,10 @@ impl ShellStore {
     pub fn summaries(&self, pinned_thread_id: Option<&str>) -> Vec<ThreadSummary> {
         let mut rows: Vec<(u8, i64, ThreadSummary)> = self
             .threads
-            .values()
-            .map(|t| {
+            .iter()
+            .map(|(key, raw)| {
+                let eff = self.effective_thread(key, raw);
+                let t = &eff;
                 let s = StatusView::of(t);
                 let running = s.is_working();
                 let rank = if s.waiting {
@@ -1095,6 +1420,9 @@ pub fn transition_events(prev: &Value, next: &Value) -> Vec<T3EventPayload> {
     let failed_now = (b.status == "failed" && (a.status != "failed" || new_run))
         || (!b.is_working() && b.status != "failed" && b.last_error.is_some() && b.last_error != a.last_error);
     if failed_now {
+        if is_already_visited_failure(next) {
+            return out;
+        }
         let detail = b
             .last_error
             .as_deref()
@@ -1170,7 +1498,49 @@ pub fn transition_events(prev: &Value, next: &Value) -> Vec<T3EventPayload> {
         return out;
     }
     if a.is_working() || (b.status == "completed" && new_run) {
-        out.push(ev("completed", "success", latest_text.unwrap_or_else(|| "Done".into())));
+        if !is_already_visited_completion(next) {
+            out.push(ev("completed", "success", latest_text.unwrap_or_else(|| "Done".into())));
+        }
+    }
+    out
+}
+
+/// Emits targeted dismissals from the full thread store (never capped by MAX_THREADS).
+pub fn dismissal_events(prev: &Value, next: &Value) -> Vec<T3DismissPayload> {
+    if prev.is_null() {
+        return Vec::new();
+    }
+    let thread_id = next.get("id").map(id_string).unwrap_or_default();
+    if thread_id.is_empty() {
+        return Vec::new();
+    }
+    let was_settled = prev.get("settledOverride").and_then(Value::as_str) == Some("settled");
+    let now_settled = next.get("settledOverride").and_then(Value::as_str) == Some("settled");
+    if now_settled && !was_settled {
+        return vec![dismiss_all(&thread_id, "settled")];
+    }
+    let visit_advanced = match (last_visited_ms(prev), last_visited_ms(next)) {
+        (Some(a), Some(b)) => b > a,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let open_advanced = match (opened_at_ms(prev), opened_at_ms(next)) {
+        (Some(a), Some(b)) => b > a,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if visit_advanced || open_advanced {
+        return vec![dismiss_all(&thread_id, "visited")];
+    }
+
+    let a = StatusView::of(prev);
+    let b = StatusView::of(next);
+    let mut out = Vec::new();
+    if a.waiting && !b.waiting {
+        out.push(dismiss_kinds(&thread_id, &["waiting", "review"], "resolved"));
+    }
+    if b.is_working() && (!a.is_working() || (b.latest_run_id.is_some() && b.latest_run_id != a.latest_run_id)) {
+        out.push(dismiss_kinds(&thread_id, &["completed", "failed"], "restarted"));
     }
     out
 }
@@ -1349,7 +1719,8 @@ mod tests {
                 "payload": {
                     "requestCompletionMarker": true,
                     "omitIdleSubagents": true,
-                    "omitOlderSettled": true
+                    "omitOlderSettled": true,
+                    "acceptShellDeltas": true
                 },
                 "headers": []
             })
@@ -1430,18 +1801,18 @@ mod tests {
         let mut failed = thread("t5", "failed", "2026-12-19T10:00:00Z");
         failed["lastError"] = json!("boom");
 
-        let (ev, _) = s.apply(&json!({"kind":"snapshot","snapshot":{"projects":[],"threads":[
+        let ev = s.apply(&json!({"kind":"snapshot","snapshot":{"projects":[],"threads":[
             thread("t1","idle","2026-12-19T10:00:00Z"),
             pending_approval,
             pending_input,
             plan_ready,
             failed
-        ]}}));
+        ]}})).events;
         assert!(ev.is_empty(), "initial snapshot must stay silent");
-        let (ev, _) = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","running","2026-12-19T10:00:01Z")}));
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","running","2026-12-19T10:00:01Z")})).events;
         assert!(ev.is_empty());
         s.apply(&json!({"kind":"synchronized"}));
-        let (ev, _) = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","completed","2026-12-19T10:00:02Z")}));
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","completed","2026-12-19T10:00:02Z")})).events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "completed");
         assert_eq!(ev[0].tone, "success");
@@ -1455,14 +1826,14 @@ mod tests {
         for id in ["q1", "q2"] {
             let change = json!({"kind":"thread.patched","threadId":"t","location":"active",
                 "patch":{"pendingRuntimeRequest":{"id":id,"kind":"user_input","blocking":false}}});
-            let (alerts, _) = store.apply(&change);
+            let alerts = store.apply(&change).events;
             assert_eq!(alerts.len(), 1);
             let row = &store.summaries(None)[0];
             assert!(row.waiting && row.running);
             assert_eq!(alerts[0].kind, "waiting");
             assert_eq!(alerts[0].attention_key, row.attention_key);
             assert_eq!(row.attention_key, Some(format!("input:{id}")));
-            assert!(store.apply(&change).0.is_empty());
+            assert!(store.apply(&change).events.is_empty());
         }
         store.apply(&json!({"kind":"thread.patched","threadId":"t","patch":{"pendingRuntimeRequest":null}}));
         assert!(store.summaries(None)[0].attention_key.is_none());
@@ -1474,7 +1845,7 @@ mod tests {
         store.begin_subscription();
         let mut t = thread("t", "running", "2026-12-21T15:10:00Z");
         t["pendingRuntimeRequest"] = json!({"id":"q","kind":"user_input","blocking":false});
-        let (events, _) = store.apply(&json!({"kind":"snapshot","snapshot":{"threads":[t]}}));
+        let events = store.apply(&json!({"kind":"snapshot","snapshot":{"threads":[t]}})).events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].attention_key.as_deref(), Some("input:q"));
     }
@@ -1482,7 +1853,7 @@ mod tests {
     #[test]
     fn full_lifecycle_toasts() {
         let mut s = synced_store(vec![thread("t1", "idle", "2026-12-19T10:00:00Z")]);
-        let up = |s: &mut ShellStore, t: Value| s.apply(&json!({"kind":"thread.updated","location":"active","thread": t})).0;
+        let up = |s: &mut ShellStore, t: Value| s.apply(&json!({"kind":"thread.updated","location":"active","thread": t})).events;
 
         // Working / running transitions never emit "started".
         assert!(up(&mut s, thread("t1", "queued", "2026-12-19T10:00:01Z")).is_empty());
@@ -1540,11 +1911,11 @@ mod tests {
     fn no_waiting_then_completed_pair_on_checkpoint_or_persisting_requests() {
         // Case 1: running -> bare waiting (checkpoint capture) -> completed emits only completed.
         let mut s = synced_store(vec![thread("t1", "running", "2026-12-19T10:00:00Z")]);
-        let ev1 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","waiting","2026-12-19T10:00:01Z")})).0;
+        let ev1 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","waiting","2026-12-19T10:00:01Z")})).events;
         assert!(ev1.is_empty());
         assert!(s.summaries(None)[0].running);
         assert!(!s.summaries(None)[0].waiting);
-        let ev2 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","completed","2026-12-19T10:00:02Z")})).0;
+        let ev2 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","completed","2026-12-19T10:00:02Z")})).events;
         assert_eq!(ev2.len(), 1);
         assert_eq!(ev2[0].kind, "completed");
 
@@ -1552,24 +1923,24 @@ mod tests {
         let mut s = synced_store(vec![thread("t2", "running", "2026-12-19T10:00:00Z")]);
         let mut w_run = thread("t2", "running", "2026-12-19T10:00:01Z");
         w_run["pendingRuntimeRequest"] = json!({"id":"link-1","kind":"user_input","userOnly":true,"createdAt":"2026-12-19T10:00:01Z"});
-        let ev1 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": w_run})).0;
+        let ev1 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": w_run})).events;
         assert_eq!(ev1.len(), 1);
         assert_eq!(ev1[0].kind, "waiting");
         let mut w_done = thread("t2", "completed", "2026-12-19T10:00:02Z");
         w_done["pendingRuntimeRequest"] = json!({"id":"link-1","kind":"user_input","userOnly":true,"createdAt":"2026-12-19T10:00:01Z"});
-        let ev2 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": w_done})).0;
+        let ev2 = s.apply(&json!({"kind":"thread.updated","location":"active","thread": w_done})).events;
         assert!(ev2.is_empty(), "same pending input on completion must not emit completed");
 
         // Case 3: pending approval arriving together with completed emits only review.
         let mut s = synced_store(vec![thread("t3", "running", "2026-12-19T10:00:00Z")]);
         let mut done_approval = thread("t3", "completed", "2026-12-19T10:00:01Z");
         done_approval["pendingRuntimeRequest"] = json!({"id":"ap-1","kind":"file-change","createdAt":"2026-12-19T10:00:01Z"});
-        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": done_approval})).0;
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": done_approval})).events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "review");
         assert_eq!(ev[0].detail, "Approval needed: file change");
         // Clearing approval on an already-completed thread must not fire a bogus completed toast.
-        let ev_clear = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t3","completed","2026-12-19T10:00:02Z")})).0;
+        let ev_clear = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t3","completed","2026-12-19T10:00:02Z")})).events;
         assert!(ev_clear.is_empty());
     }
 
@@ -1609,10 +1980,10 @@ mod tests {
             t
         }]);
         let ev_mid = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"p1",
-            "patch":{"hasActionableProposedPlan":true}})).0;
+            "patch":{"hasActionableProposedPlan":true}})).events;
         assert!(ev_mid.is_empty(), "plan streaming during running stays quiet");
         let ev_done = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"p1",
-            "patch":{"status":"completed","updatedAt":"2026-12-19T10:00:02Z"}})).0;
+            "patch":{"status":"completed","updatedAt":"2026-12-19T10:00:02Z"}})).events;
         assert_eq!(ev_done.len(), 1);
         assert_eq!(ev_done[0].kind, "review");
         assert_eq!(ev_done[0].detail, "Plan ready for review");
@@ -1621,7 +1992,7 @@ mod tests {
         assert!(s.summaries(None)[0].needs_review);
         // Subsequent patch or manual settle must not duplicate review or emit completed.
         let ev_settle = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"p1",
-            "patch":{"settledOverride":"settled","settledAt":"2026-12-19T10:00:03Z"}})).0;
+            "patch":{"settledOverride":"settled","settledAt":"2026-12-19T10:00:03Z"}})).events;
         assert!(ev_settle.is_empty());
 
         // Ordinary completed text mentioning review/approval is still "completed" (no text guessing),
@@ -1630,11 +2001,11 @@ mod tests {
         let mut done = thread("c1", "completed", "2026-12-19T10:00:01Z");
         done["latestRunId"] = json!("run-c1");
         done["latestVisibleMessage"]["text"] = json!("Ready for review, please approve.");
-        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": done})).0;
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": done})).events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "completed");
         let ev_manual_settle = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"c1",
-            "patch":{"settledOverride":"settled","settledAt":"2026-12-19T10:00:02Z"}})).0;
+            "patch":{"settledOverride":"settled","settledAt":"2026-12-19T10:00:02Z"}})).events;
         assert!(ev_manual_settle.is_empty(), "manual settle must never notify");
     }
 
@@ -1643,34 +2014,34 @@ mod tests {
         // Subagent background task holds completion until it clears.
         let mut s = synced_store(vec![thread("b1", "running", "2026-12-19T10:00:00Z")]);
         let ev1 = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"b1",
-            "patch":{"status":"completed","pendingBackgroundTasks":[{"taskId":"sub-1","kind":"subagent"}]}})).0;
+            "patch":{"status":"completed","pendingBackgroundTasks":[{"taskId":"sub-1","kind":"subagent"}]}})).events;
         assert!(ev1.is_empty(), "awaited background subagent holds completion");
         assert!(s.summaries(None)[0].running);
         let ev2 = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"b1",
-            "patch":{"pendingBackgroundTasks":[]}})).0;
+            "patch":{"pendingBackgroundTasks":[]}})).events;
         assert_eq!(ev2.len(), 1);
         assert_eq!(ev2[0].kind, "completed");
 
         // Task with needsUserAction -> waiting (once per taskId).
         let mut s = synced_store(vec![thread("u1", "running", "2026-12-19T10:00:00Z")]);
         let ev = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"u1",
-            "patch":{"status":"completed","pendingBackgroundTasks":[{"taskId":"act-1","kind":"command","needsUserAction":true}]}})).0;
+            "patch":{"status":"completed","pendingBackgroundTasks":[{"taskId":"act-1","kind":"command","needsUserAction":true}]}})).events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "waiting");
         assert_eq!(ev[0].detail, "Waiting for your action");
         let ev_dup = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"u1",
-            "patch":{"updatedAt":"2026-12-19T10:00:05Z"}})).0;
+            "patch":{"updatedAt":"2026-12-19T10:00:05Z"}})).events;
         assert!(ev_dup.is_empty());
 
         // Guest request count 0 -> 1 emits waiting once.
         let mut s = synced_store(vec![thread("g1", "idle", "2026-12-19T10:00:00Z")]);
         let ev = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"g1",
-            "patch":{"pendingGuestMessageCount":1}})).0;
+            "patch":{"pendingGuestMessageCount":1}})).events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "waiting");
         assert_eq!(ev[0].detail, "Guest request waiting");
         assert!(s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"g1",
-            "patch":{"pendingGuestMessageCount":2}})).0.is_empty());
+            "patch":{"pendingGuestMessageCount":2}})).events.is_empty());
     }
 
     #[test]
@@ -1690,17 +2061,17 @@ mod tests {
     #[test]
     fn completed_with_error_is_not_success_and_idle_counts() {
         let mut s = synced_store(vec![thread("t1", "running", "2026-12-19T10:00:00Z")]);
-        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","idle","2026-12-19T10:00:01Z")})).0;
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("t1","idle","2026-12-19T10:00:01Z")})).events;
         assert_eq!(ev[0].kind, "completed");
         let mut s = synced_store(vec![thread("t1", "running", "2026-12-19T10:00:00Z")]);
         let mut t = thread("t1", "completed", "2026-12-19T10:00:01Z");
         t["lastError"] = json!("rate limited");
-        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": t})).0;
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": t})).events;
         assert_eq!(ev[0].kind, "failed");
         let mut s = synced_store(vec![thread("t1", "running", "2026-12-19T10:00:00Z")]);
         let mut lim = thread("t1", "failed", "2026-12-19T10:00:01Z");
         lim["lastErrorClass"] = json!("usage_limit");
-        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": lim})).0;
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": lim})).events;
         assert_eq!(ev[0].kind, "failed");
         assert_eq!(ev[0].detail, "Usage limit reached.");
     }
@@ -1708,11 +2079,11 @@ mod tests {
     #[test]
     fn new_thread_appearing_running_or_completed_is_quiet_but_attention_notifies() {
         let mut s = synced_store(vec![]);
-        assert!(s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("n1","running","2026-12-19T10:00:00Z")})).0.is_empty());
-        assert!(s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("n2","completed","2026-12-19T10:00:00Z")})).0.is_empty());
+        assert!(s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("n1","running","2026-12-19T10:00:00Z")})).events.is_empty());
+        assert!(s.apply(&json!({"kind":"thread.updated","location":"active","thread": thread("n2","completed","2026-12-19T10:00:00Z")})).events.is_empty());
         let mut need_review = thread("n3", "running", "2026-12-19T10:00:00Z");
         need_review["pendingRuntimeRequest"] = json!({"id":"r1","kind":"permission","createdAt":"2026-12-19T10:00:00Z"});
-        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": need_review})).0;
+        let ev = s.apply(&json!({"kind":"thread.updated","location":"active","thread": need_review})).events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "review");
     }
@@ -1720,16 +2091,17 @@ mod tests {
     #[test]
     fn patch_merges_and_toasts() {
         let mut s = synced_store(vec![thread("t1", "running", "2026-12-19T10:00:00Z")]);
-        let (ev, changed) = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t1",
+        let res = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t1",
             "patch": {"status":"completed","updatedAt":"2026-12-19T10:00:09Z"}}));
-        assert!(changed);
-        assert_eq!(ev[0].kind, "completed");
+        assert!(res.changed);
+        assert_eq!(res.events[0].kind, "completed");
         assert_eq!(s.threads["t1"]["title"], "Thread t1", "untouched keys survive");
         assert_eq!(s.threads["t1"]["status"], "completed");
         // Unknown thread: ignored. Archive location: removed.
-        assert!(!s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"zz","patch":{"status":"running"}})).1);
-        let (_, changed) = s.apply(&json!({"kind":"thread.patched","location":"archive","threadId":"t1","patch":{}}));
-        assert!(changed);
+        assert!(!s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"zz","patch":{"status":"running"}})).changed);
+        let res = s.apply(&json!({"kind":"thread.patched","location":"archive","threadId":"t1","patch":{}}));
+        assert!(res.changed);
+        assert_eq!(res.dismissals, vec![dismiss_all("t1", "removed")]);
         assert!(s.threads.is_empty());
     }
 
@@ -1764,8 +2136,8 @@ mod tests {
         ap["pendingRuntimeRequest"] = json!({"id":"a1","kind":"command","createdAt":"2026-12-19T10:05:00Z"});
         let mut t4_next = thread("t4", "completed", "2026-12-19T10:05:00Z");
         t4_next["latestRunId"] = json!("run-2");
-        let (ev, _) = s.apply(&json!({"kind":"snapshot","snapshot":{"projects":[{"id":"p1","title":"Repo"}],
-            "threads":[w, thread("t2","running","2026-12-19T10:05:00Z"), ap, t4_next]}}));
+        let ev = s.apply(&json!({"kind":"snapshot","snapshot":{"projects":[{"id":"p1","title":"Repo"}],
+            "threads":[w, thread("t2","running","2026-12-19T10:05:00Z"), ap, t4_next]}})).events;
         assert_eq!(ev.len(), 3);
         assert_eq!((ev[0].thread_id.as_str(), ev[0].kind.as_str(), ev[0].detail.as_str()), ("t1", "waiting", "Needs you: user input"));
         assert_eq!((ev[1].thread_id.as_str(), ev[1].kind.as_str(), ev[1].detail.as_str()), ("t3", "review", "Approval needed: command"));
@@ -1797,11 +2169,11 @@ mod tests {
         }
         check(&store, "run", ThreadSection::Working);
         for (value, section) in [("settled", ThreadSection::Settled), ("active", ThreadSection::Open)] {
-            let (events, changed) = store.apply(&json!({
+            let res = store.apply(&json!({
                 "kind":"thread.patched","location":"active","threadId":"done",
                 "patch":{"settledOverride":value}
             }));
-            assert!(events.is_empty() && changed);
+            assert!(res.events.is_empty() && res.changed);
             check(&store, "done", section);
         }
     }
@@ -1851,8 +2223,8 @@ mod tests {
         assert_eq!(wire["group"]["icon"]["glyph"], "activity");
         assert_eq!(wire["group"]["name"], "Ship Pulse");
         for change in [json!({"id":"g2","name":"Release"}), Value::Null] {
-            let (events, changed) = store.apply(&json!({"kind":"thread.patched","threadId":"t00","patch":{"group":change}}));
-            assert!(changed && events.is_empty());
+            let res = store.apply(&json!({"kind":"thread.patched","threadId":"t00","patch":{"group":change}}));
+            assert!(res.changed && res.events.is_empty());
             assert_eq!(store.summaries(None)[0].group.as_ref().map(|g| g.id.as_str()), change["id"].as_str());
         }
     }
@@ -1876,7 +2248,7 @@ mod tests {
     #[test]
     fn enrichment_snapshot_preserves_threads_and_projects() {
         let mut s = synced_store(vec![thread("t1", "running", "2026-12-19T10:00:00Z")]);
-        let (ev, changed) = s.apply(&json!({
+        let res = s.apply(&json!({
             "kind": "snapshot",
             "resolvedRepositoryIdentityRoots": ["/workspace/repo"],
             "snapshot": {
@@ -1887,8 +2259,8 @@ mod tests {
                 "archivedThreads": []
             }
         }));
-        assert!(ev.is_empty());
-        assert!(changed);
+        assert!(res.events.is_empty());
+        assert!(res.changed);
         assert_eq!(s.threads.len(), 1);
         assert!(s.threads.contains_key("t1"));
         assert_eq!(s.projects.len(), 2);
@@ -1971,5 +2343,90 @@ mod tests {
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, vec!["baseUrl", "connected", "environmentLabel", "error", "paired", "pinnedThreadId", "projects", "threads"]);
+    }
+
+    #[test]
+    fn dismissals_fire_on_visit_open_resolve_restart_settle_and_remove_beyond_cap() {
+        let mut threads = Vec::new();
+        for i in 0..16 {
+            threads.push(thread(&format!("t{i:02}"), "running", "2026-12-21T10:00:00Z"));
+        }
+        let mut s = synced_store(threads);
+        // t00 is well past MAX_THREADS when sorted by id/updatedAt; dismissals still emit.
+        let r = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t00",
+            "patch":{"lastVisitedAt":"2026-12-21T10:01:00Z"}}));
+        assert_eq!(r.dismissals, vec![dismiss_all("t00", "visited")]);
+
+        let r = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t01",
+            "patch":{"opens":{"openedAt":1766311260000_i64}}}));
+        assert_eq!(r.dismissals, vec![dismiss_all("t01", "visited")]);
+
+        let mut waiting = thread("t02", "running", "2026-12-21T10:00:00Z");
+        waiting["pendingRuntimeRequest"] = json!({"id":"q1","kind":"user_input"});
+        s.apply(&json!({"kind":"thread.updated","location":"active","thread": waiting}));
+        let r = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t02",
+            "patch":{"pendingRuntimeRequest":null}}));
+        assert_eq!(r.dismissals, vec![dismiss_kinds("t02", &["waiting", "review"], "resolved")]);
+
+        s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t03",
+            "patch":{"status":"completed","latestRunId":"r1"}}));
+        let r = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t03",
+            "patch":{"status":"running","latestRunId":"r2"}}));
+        assert_eq!(r.dismissals, vec![dismiss_kinds("t03", &["completed", "failed"], "restarted")]);
+
+        let r = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"t04",
+            "patch":{"settledOverride":"settled"}}));
+        assert_eq!(r.dismissals, vec![dismiss_all("t04", "settled")]);
+
+        let r = s.apply(&json!({"kind":"thread.removed","location":"active","threadId":"t05"}));
+        assert_eq!(r.dismissals, vec![dismiss_all("t05", "removed")]);
+    }
+
+    #[test]
+    fn reconnect_suppresses_already_visited_and_dismisses_offline_resolutions() {
+        let mut t_wait = thread("t_wait", "running", "2026-12-21T10:00:00Z");
+        t_wait["pendingRuntimeRequest"] = json!({"id":"q1","kind":"user_input"});
+        let t_gone = thread("t_gone", "running", "2026-12-21T10:00:00Z");
+        let t_read = thread("t_read", "running", "2026-12-21T10:00:00Z");
+        let t_fail = thread("t_fail", "running", "2026-12-21T10:00:00Z");
+        let mut s = synced_store(vec![t_wait, t_gone, t_read, t_fail]);
+        s.begin_subscription();
+
+        let t_wait_next = thread("t_wait", "running", "2026-12-21T10:02:00Z");
+        let mut t_read_next = thread("t_read", "completed", "2026-12-21T10:02:00Z");
+        t_read_next["latestRunCompletedAt"] = json!("2026-12-21T10:01:00Z");
+        t_read_next["lastVisitedAt"] = json!("2026-12-21T10:01:05Z");
+        let mut t_fail_next = thread("t_fail", "failed", "2026-12-21T10:02:00Z");
+        t_fail_next["latestRunCompletedAt"] = json!("2026-12-21T10:01:00Z");
+        t_fail_next["lastVisitedAt"] = json!("2026-12-21T10:01:10Z");
+        let r = s.apply(&json!({"kind":"snapshot","snapshot":{"projects":[{"id":"p1","title":"Repo"}],
+            "threads":[t_wait_next, t_read_next, t_fail_next]}}));
+        assert!(r.events.is_empty(), "already-visited completion/failure must stay quiet: {:?}", r.events);
+        assert!(r.dismissals.contains(&dismiss_all("t_gone", "removed")));
+        assert!(r.dismissals.contains(&dismiss_kinds("t_wait", &["waiting", "review"], "resolved")));
+    }
+
+    #[test]
+    fn subagent_pending_request_surfaces_on_parent_and_clears_when_resolved() {
+        let parent = thread("parent", "running", "2026-12-21T10:00:00Z");
+        let mut s = synced_store(vec![parent]);
+        let mut sub = thread("sub1", "running", "2026-12-21T10:00:01Z");
+        sub["lineage"] = json!({"parentThreadId":"parent","relationshipToParent":"subagent","rootThreadId":"parent"});
+        sub["pendingRuntimeRequest"] = json!({"id":"ap1","kind":"command"});
+        let r = s.apply(&json!({"kind":"thread.updated","location":"active","thread": sub}));
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.events[0].thread_id, "parent");
+        assert_eq!(r.events[0].kind, "review");
+        assert_eq!(r.events[0].attention_key.as_deref(), Some("approval:sub:sub1:ap1"));
+        let rows = s.summaries(None);
+        assert_eq!(rows.len(), 1, "subagent stays hidden from summaries");
+        assert_eq!(rows[0].id, "parent");
+        assert!(rows[0].waiting && rows[0].needs_review);
+        assert_eq!(rows[0].attention_key.as_deref(), Some("approval:sub:sub1:ap1"));
+
+        let r_clear = s.apply(&json!({"kind":"thread.patched","location":"active","threadId":"sub1",
+            "patch":{"pendingRuntimeRequest":null}}));
+        assert_eq!(r_clear.dismissals, vec![dismiss_kinds("parent", &["waiting", "review"], "resolved")]);
+        assert!(!s.summaries(None)[0].waiting);
     }
 }

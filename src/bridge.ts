@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
-  HitRect, HudConfig, InitialStatePayload, T3EventPayload,
+  HitRect, HudConfig, InitialStatePayload, T3DismissPayload, T3EventPayload,
   ThreadSection, T3SendPromptResponse, T3StatePayload,
   VoiceDevice, VoiceDownloadProgress, VoiceHotkeyPayload, VoiceModelInfo, VoiceTranscribeArgs, VoiceTranscript,
 } from "./types";
@@ -9,6 +9,7 @@ import type {
 type Events = {
   "t3:state": T3StatePayload;
   "t3:event": T3EventPayload;
+  "t3:dismiss": T3DismissPayload;
   "hud:action": { action: "toggle" | "quick_command" | "open_card" | "collapse" };
   "hud:hover": { inside: boolean };
   "hud:config": HudConfig;
